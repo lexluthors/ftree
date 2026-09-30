@@ -555,8 +555,8 @@ impl App {
             }
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => self.set_toast(format!("已在 {} 打开终端", dir.to_string_lossy())),
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已在 {} 打开终端", dir.to_string_lossy())),
             Err(e) => self.set_toast(format!("打开终端失败: {e}")),
         }
     }
@@ -571,8 +571,8 @@ impl App {
         let mut cmd = Command::new("open");
         cmd.arg("-R").arg(path);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => self.set_toast(format!("已在 Finder 中定位 {}", path.to_string_lossy())),
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已在 Finder 中定位 {}", path.to_string_lossy())),
             Err(e) => self.set_toast(format!("打开文件管理器失败: {e}")),
         }
     }
@@ -604,8 +604,8 @@ impl App {
                     cmd.arg(arg);
                 }
                 cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                match cmd.spawn() {
-                    Ok(_) => {
+                match crate::spawn_and_reap(&mut cmd) {
+                    Ok(()) => {
                         self.set_toast(format!("已在 {} 中定位 {}", manager, path.to_string_lossy()));
                         return;
                     }
@@ -624,8 +624,8 @@ impl App {
         let mut cmd = Command::new("xdg-open");
         cmd.arg(&dir);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => self.set_toast(format!("已在文件管理器中打开 {}", dir.to_string_lossy())),
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已在文件管理器中打开 {}", dir.to_string_lossy())),
             Err(e) => self.set_toast(format!("打开文件管理器失败: {e}")),
         }
     }
@@ -685,8 +685,8 @@ impl App {
             }
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => self.set_toast(format!("已在 {} 启动 Claude Code yolo 模式", dir.to_string_lossy())),
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已在 {} 启动 Claude Code yolo 模式", dir.to_string_lossy())),
             Err(e) => self.set_toast(format!("启动 Claude Code 失败: {e}")),
         }
     }
@@ -1037,9 +1037,11 @@ pause
     // ---------- 双击打开 ----------
 
     /// 用 terax 编辑器打开文本文件（Linux 版）。
-    /// 使用 setsid 让 terax 完全脱离 ftree 的终端会话，避免 GUI 初始化时
-    /// 与显示服务器交互导致桌面崩溃。
-    /// 启动后尝试使用 xdotool/wmctrl 激活窗口到最顶层。
+    /// 使用 setsid 让 terax 完全脱离 ftree 的终端会话（ftree/终端退出时不会被带走）。
+    /// 窗口置顶交给 terax 自身的 single-instance 逻辑处理：**不要**从 ftree 侧用
+    /// xdotool 强制激活——在窗口尚未完成 allocation 时发 _NET_ACTIVE_WINDOW，
+    /// 会让 GNOME Shell 46 的尺寸变化动画崩在 windowManager.js 的
+    /// `_prepareAnimationInfo`（Clutter 断言 → SIGABRT → 整个会话被注销）。
     #[cfg(not(target_os = "macos"))]
     fn open_with_terax(&mut self, path: &std::path::Path) {
         let Some(bin) = terax_binary() else {
@@ -1050,21 +1052,16 @@ pause
         let mut cmd = Command::new("setsid");
         cmd.arg(&bin).arg(path);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => {
-                // 尝试激活 terax 窗口到最顶层（后台执行，不阻塞主流程）
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_millis(300));
-                    activate_terax_window();
-                });
-                self.set_toast(format!("已用 terax 打开 {}", file_name_display(path)));
-            }
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已用 terax 打开 {}", file_name_display(path))),
             Err(e) => self.set_toast(format!("terax 启动失败: {e}")),
         }
     }
 
     /// 用 terax 编辑器打开文本文件（macOS 版）。
-    /// macOS 上使用 open 命令启动 .app 应用，并使用 osascript 激活窗口。
+    /// macOS 上使用 open 命令启动 .app 应用（`open -a` 本身会把应用带到前台）；
+    /// 已在运行的实例由 terax 自己的 single-instance 逻辑置顶，
+    /// 因此不再额外用 osascript 激活窗口。
     #[cfg(target_os = "macos")]
     fn open_with_terax(&mut self, path: &std::path::Path) {
         let mut cmd = if let Some(bin) = terax_binary() {
@@ -1082,21 +1079,8 @@ pause
             return;
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => {
-                // macOS: 使用 osascript 激活 Terax 窗口到最顶层
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_millis(300));
-                    let _ = Command::new("osascript")
-                        .arg("-e")
-                        .arg("tell application \"Terax\" to activate")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                });
-                self.set_toast(format!("已用 terax 打开 {}", file_name_display(path)));
-            }
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已用 terax 打开 {}", file_name_display(path))),
             Err(e) => self.set_toast(format!("terax 启动失败: {e}")),
         }
     }
@@ -1107,8 +1091,8 @@ pause
         let mut cmd = Command::new("xdg-open");
         cmd.arg(path);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => self.set_toast(format!("已用默认应用打开 {}", file_name_display(path))),
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已用默认应用打开 {}", file_name_display(path))),
             Err(e) => self.set_toast(format!("打开失败: {e}")),
         }
     }
@@ -1119,8 +1103,8 @@ pause
         let mut cmd = Command::new("open");
         cmd.arg(path);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => self.set_toast(format!("已用默认应用打开 {}", file_name_display(path))),
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已用默认应用打开 {}", file_name_display(path))),
             Err(e) => self.set_toast(format!("打开失败: {e}")),
         }
     }
@@ -1512,8 +1496,8 @@ read
             }
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => self.set_toast(format!("已在终端打开 {}", label)),
+        match crate::spawn_and_reap(&mut cmd) {
+            Ok(()) => self.set_toast(format!("已在终端打开 {}", label)),
             Err(e) => self.set_toast(format!("打开终端失败: {e}")),
         }
     }
@@ -1760,39 +1744,6 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 #[cfg(not(target_os = "macos"))]
 fn terax_binary() -> Option<String> {
     find_in_path("terax").map(|p| p.to_string_lossy().into_owned())
-}
-
-/// 激活 terax 窗口到最顶层（Linux 版）。
-/// 使用 xdotool 通过窗口类名查找并激活窗口（获得焦点，弹到前面）。
-#[cfg(not(target_os = "macos"))]
-fn activate_terax_window() {
-    // 优先尝试 xdotool（支持 X11）
-    if find_in_path("xdotool").is_none() {
-        return;
-    }
-
-    // 通过窗口类名查找 terax 窗口（比标题更可靠）
-    // xdotool search --class terax 可以匹配窗口类名包含 "terax" 的窗口
-    let output = Command::new("xdotool")
-        .args(["search", "--class", "terax"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-
-    if let Ok(out) = output {
-        let windows = String::from_utf8_lossy(&out.stdout);
-        // 取最后一个窗口（最新创建的）
-        if let Some(wid) = windows.lines().last() {
-            // 激活窗口：获得焦点 + 切换到该窗口所在桌面 + 置于顶层
-            let _ = Command::new("xdotool")
-                .args(["windowactivate", "--sync", wid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
 }
 
 /// 查找 terax 可执行文件（macOS：PATH → .app 内置二进制）
