@@ -1,0 +1,832 @@
+//! 移动端构建安装：识别项目类型、检测已连接设备、生成终端执行脚本。
+//!
+//! - Flutter 项目：
+//!   - Android：`flutter build apk --debug` + `flutter install --debug -d <device>`
+//!   - iOS：`flutter build ios --profile` + `xcrun devicectl device install/process launch`
+//!     （iOS debug 包只能由 flutter 工具启动，桌面点开会提示
+//!     "Flutter App can only be launched from flutter tooling"；而 `flutter run`
+//!     又依赖 macOS「本地网络」权限做 mDNS 发现。profile 是 AOT 构建，
+//!     可由 devicectl 直接安装并启动，之后也能随时从桌面打开）
+//! - 原生 Android：Gradle `installDebug`（通过 ANDROID_SERIAL 绑定设备）
+//! - 原生 iOS：`xcodebuild ... build` + `xcrun devicectl device install`
+//!   + `xcrun devicectl device process launch`（安装后自动启动）
+//!
+//! 设备检测在打开终端之前完成（带超时）；没有连接设备时直接返回提示，
+//! 由调用方以 toast 展示，不会弹出终端窗口。
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::clipboard::read_cmd_with_timeout;
+use crate::templates::quote;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MobileTarget {
+    Android,
+    Ios,
+}
+
+/// 「更多」菜单中一次构建安装操作的执行计划。
+pub struct MobilePlan {
+    /// 执行构建的目录（Flutter 工程根目录 / 原生工程根目录）
+    pub dir: PathBuf,
+    /// 在系统终端中执行的脚本
+    pub script: String,
+    /// 终端 toast 标签
+    pub label: &'static str,
+}
+
+/// 设备检测超时。adb 首次拉起 server、devicectl 首次连接都可能稍慢，
+/// 但 TUI 线程会同步等待，不能无限阻塞。
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 根据目标平台准备构建安装计划。
+/// `dir` 为光标所在目录，`root` 为文件树根目录（向上查找工程根时不会越过它）。
+pub fn prepare(target: MobileTarget, dir: &Path, root: &Path) -> Result<MobilePlan, String> {
+    match target {
+        MobileTarget::Android => prepare_android(dir, root),
+        MobileTarget::Ios => prepare_ios(dir, root),
+    }
+}
+
+fn prepare_android(dir: &Path, root: &Path) -> Result<MobilePlan, String> {
+    // Flutter 工程优先：即使光标在 android/ 子目录里，也用 flutter 工具链构建
+    if let Some(project) = find_project_root(dir, root, is_flutter_project) {
+        if !project.join("android").is_dir() {
+            return Err("该 Flutter 项目未启用 Android 平台（缺少 android/ 目录）".to_string());
+        }
+        if !has_command("flutter") {
+            return Err("未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH".to_string());
+        }
+        let device = android_device()?;
+        let script = flutter_android_script(&project, &device);
+        return Ok(MobilePlan {
+            dir: project,
+            script,
+            label: "Flutter Android 构建安装",
+        });
+    }
+
+    let project = find_android_project_root(dir, root)
+        .ok_or_else(|| "当前目录不是 Flutter / Android 原生项目".to_string())?;
+
+    if !project.join("gradlew").is_file() && !has_command("gradle") {
+        return Err("未找到 Gradle（项目缺少 gradlew，系统也未安装 gradle）".to_string());
+    }
+
+    let device = android_device()?;
+    let script = android_script(&project, &device);
+    Ok(MobilePlan {
+        dir: project,
+        script,
+        label: "Android 构建安装",
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_ios(_dir: &Path, _root: &Path) -> Result<MobilePlan, String> {
+    // iOS 构建依赖 Xcode，只能在 macOS 上完成
+    Err("iOS 构建安装仅支持 macOS".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_ios(dir: &Path, root: &Path) -> Result<MobilePlan, String> {
+    if let Some(project) = find_project_root(dir, root, is_flutter_project) {
+        if !project.join("ios").is_dir() {
+            return Err("该 Flutter 项目未启用 iOS 平台（缺少 ios/ 目录）".to_string());
+        }
+        if !has_command("xcodebuild") {
+            return Err("未找到 xcodebuild，请安装 Xcode".to_string());
+        }
+        if !has_command("flutter") {
+            return Err("未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH".to_string());
+        }
+        let device = ios_device()?;
+        let script = flutter_ios_script(&project, &device);
+        return Ok(MobilePlan {
+            dir: project,
+            script,
+            label: "Flutter iOS 构建安装",
+        });
+    }
+
+    let project = find_project_root(dir, root, is_ios_project)
+        .ok_or_else(|| "当前目录不是 Flutter / iOS 原生项目".to_string())?;
+    if !has_command("xcodebuild") {
+        return Err("未找到 xcodebuild，请安装 Xcode".to_string());
+    }
+    let device = ios_device()?;
+    let script = ios_script(&project, &device);
+    Ok(MobilePlan {
+        dir: project,
+        script,
+        label: "iOS 构建安装",
+    })
+}
+
+// ---------- 工程识别 ----------
+
+/// 从 `dir` 开始向上查找（包含 `dir` 自身，最多到 `root`），
+/// 返回第一个满足 `pred` 的目录。
+fn find_project_root(dir: &Path, root: &Path, pred: fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if pred(p) {
+            return Some(p.to_path_buf());
+        }
+        if p == root {
+            break;
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// Flutter 工程：pubspec.yaml 依赖 flutter SDK（或包含顶层 flutter: 配置）。
+fn is_flutter_project(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("pubspec.yaml")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let line = line.trim();
+        line == "flutter:" || line == "sdk: flutter"
+    })
+}
+
+/// 原生 Android 的构建根目录：从光标目录向上找 Android 工程标记，
+/// 再优先选择同一祖先链上的 Gradle 根（settings.gradle / gradlew），
+/// 避免光标在 `app/` 模块里时误把模块目录当成构建根。
+fn find_android_project_root(dir: &Path, root: &Path) -> Option<PathBuf> {
+    let mut android = None;
+    let mut gradle = None;
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if android.is_none() && is_android_project(p) {
+            android = Some(p.to_path_buf());
+        }
+        if gradle.is_none() && is_gradle_root(p) {
+            gradle = Some(p.to_path_buf());
+        }
+        if p == root {
+            break;
+        }
+        cur = p.parent();
+    }
+    android.as_ref()?;
+    gradle.or(android)
+}
+
+fn is_gradle_root(dir: &Path) -> bool {
+    dir.join("gradlew").is_file()
+        || dir.join("settings.gradle").is_file()
+        || dir.join("settings.gradle.kts").is_file()
+}
+
+/// 原生 Android 工程：标准 app 模块的 AndroidManifest.xml，
+/// 或 Gradle 构建脚本中使用了 Android 插件。
+fn is_android_project(dir: &Path) -> bool {
+    if dir.join("app/src/main/AndroidManifest.xml").is_file()
+        || dir.join("src/main/AndroidManifest.xml").is_file()
+    {
+        return true;
+    }
+    [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "app/build.gradle",
+        "app/build.gradle.kts",
+    ]
+    .iter()
+    .any(|f| gradle_mentions_android(&dir.join(f)))
+}
+
+fn gradle_mentions_android(file: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .map(|text| text.contains("com.android"))
+        .unwrap_or(false)
+}
+
+/// 原生 iOS 工程：目录下存在 .xcworkspace 或 .xcodeproj。
+fn is_ios_project(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.filter_map(|e| e.ok()).any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        name.ends_with(".xcworkspace") || name.ends_with(".xcodeproj")
+    })
+}
+
+// ---------- 设备检测 ----------
+
+fn android_device() -> Result<String, String> {
+    if !has_command("adb") {
+        return Err("未检测到 adb，请安装 Android SDK Platform Tools".to_string());
+    }
+    match read_cmd_with_timeout("adb", &["devices"], DEVICE_TIMEOUT) {
+        Some(out) => parse_adb_devices(&out).ok_or_else(|| {
+            "未检测到已连接的安卓设备，请连接设备并开启 USB 调试（手机端需授权）".to_string()
+        }),
+        None => Err("检测安卓设备超时，请检查 adb 是否正常工作".to_string()),
+    }
+}
+
+/// 解析 `adb devices`：只认状态为 `device` 的行（排除 offline / unauthorized）。
+fn parse_adb_devices(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let mut tokens = line.split_whitespace();
+        let (Some(serial), Some(state)) = (tokens.next(), tokens.next()) else {
+            continue;
+        };
+        if state == "device" {
+            return Some(serial.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn ios_device() -> Result<String, String> {
+    // Xcode 15+：devicectl 带 Reality 列，可以精确过滤模拟器
+    if let Some(out) =
+        read_cmd_with_timeout("xcrun", &["devicectl", "list", "devices"], DEVICE_TIMEOUT)
+    {
+        if let Some(id) = parse_devicectl_devices(&out) {
+            return Ok(id);
+        }
+    }
+    // 旧版 Xcode 回退：xctrace 的 Devices 段只包含物理设备
+    if let Some(out) = read_cmd_with_timeout("xcrun", &["xctrace", "list", "devices"], DEVICE_TIMEOUT)
+    {
+        if let Some(id) = parse_xctrace_devices(&out) {
+            return Ok(id);
+        }
+    }
+    Err("未检测到已连接的 iOS 真机设备，请用数据线连接并在手机上信任此电脑".to_string())
+}
+
+/// 解析 `xcrun devicectl list devices` 的表格输出。
+/// 形如：`iPhone  00008101-... (UDID)  connected  iPhone 12 mini  physical`
+#[cfg(any(target_os = "macos", test))]
+fn parse_devicectl_devices(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if !tokens.iter().any(|t| *t == "connected") || !tokens.iter().any(|t| *t == "physical")
+        {
+            continue;
+        }
+        if let Some(pos) = tokens.iter().position(|t| *t == "(UDID)") {
+            if pos > 0 {
+                return Some(tokens[pos - 1].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 解析 `xcrun xctrace list devices` 的 `== Devices ==` 段。
+/// 形如：`iPhone (27.0.1) (00008101-...)`；主机名行只有一个括号，会被排除。
+#[cfg(any(target_os = "macos", test))]
+fn parse_xctrace_devices(output: &str) -> Option<String> {
+    let mut in_devices = false;
+    for line in output.lines() {
+        let line = line.trim();
+        if line.starts_with("==") {
+            in_devices = line.contains("Devices") && !line.contains("Simulators");
+            continue;
+        }
+        if !in_devices || line.is_empty() {
+            continue;
+        }
+        // 至少两组括号：版本号 + UDID
+        let groups: Vec<&str> = line.split('(').collect();
+        if groups.len() < 3 {
+            continue;
+        }
+        let udid = groups.last()?.trim().trim_end_matches(')').trim();
+        if udid.len() >= 20 {
+            return Some(udid.to_string());
+        }
+    }
+    None
+}
+
+fn has_command(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+    })
+}
+
+// ---------- 构建脚本 ----------
+
+fn tail_hint() -> &'static str {
+    r#"echo ""
+echo "按 Enter 键关闭..."
+read
+"#
+}
+
+/// 脚本公共头部：进入项目目录、打印目标信息。
+fn script_header(title: &str, project: &Path, device: &str) -> String {
+    let dir = quote(&project.to_string_lossy());
+    let device = quote(device);
+    let project_display = project.display().to_string();
+    format!(
+        r#"cd {dir} || {{ echo "✗ 无法进入项目目录"; echo ""; echo "按 Enter 键关闭..."; read; exit 1; }}
+echo "=== {title} ==="
+echo "项目: {project_display}"
+DEVICE={device}
+echo "设备: $DEVICE"
+echo ""
+"#
+    )
+}
+
+/// iOS 构建完成后的公共流程：安装 →（devicectl / ios-deploy）→ 读取 Bundle ID → 启动。
+/// 依赖调用方已设置 `$APP`（.app 路径）和 `$DEVICE`。
+fn ios_install_launch_tail() -> String {
+    format!(
+        r#"echo ""
+echo "正在安装到设备..."
+INSTALLER=""
+if xcrun devicectl --version >/dev/null 2>&1; then
+    xcrun devicectl device install app --device "$DEVICE" "$APP"
+    STATUS=$?
+    INSTALLER="devicectl"
+elif command -v ios-deploy >/dev/null 2>&1; then
+    ios-deploy --id "$DEVICE" --bundle "$APP"
+    STATUS=$?
+    INSTALLER="ios-deploy"
+else
+    echo "✗ 未找到 devicectl（需要 Xcode 15+）或 ios-deploy"
+    STATUS=1
+fi
+if [ $STATUS -ne 0 ]; then
+    echo ""
+    echo "✗ 安装失败（退出码 $STATUS）"
+    {tail}
+    exit $STATUS
+fi
+echo "✓ 安装完成"
+
+echo ""
+echo "正在启动应用..."
+BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist" 2>/dev/null)
+if [ -z "$BUNDLE_ID" ]; then
+    echo "✗ 无法读取 Bundle ID（$APP/Info.plist）"
+    {tail}
+    exit 1
+fi
+if [ "$INSTALLER" = "devicectl" ]; then
+    xcrun devicectl device process launch --terminate-existing --device "$DEVICE" "$BUNDLE_ID"
+    STATUS=$?
+elif [ "$INSTALLER" = "ios-deploy" ]; then
+    ios-deploy --id "$DEVICE" --justlaunch --bundle "$APP"
+    STATUS=$?
+else
+    STATUS=1
+fi
+
+echo ""
+if [ $STATUS -eq 0 ]; then
+    echo "✓ 构建、安装并启动完成"
+else
+    echo "✗ 启动失败（退出码 $STATUS）"
+fi
+{tail}"#,
+        tail = tail_hint(),
+    )
+}
+
+fn flutter_android_script(project: &Path, device: &str) -> String {
+    format!(
+        r#"{header}if ! command -v flutter >/dev/null 2>&1; then
+    echo "✗ 未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH"
+    STATUS=1
+else
+    # flutter install 只负责安装已构建的产物，必须先显式 build
+    flutter build apk --debug
+    STATUS=$?
+    if [ $STATUS -eq 0 ]; then
+        flutter install --debug -d "$DEVICE"
+        STATUS=$?
+    fi
+fi
+echo ""
+if [ $STATUS -eq 0 ]; then
+    echo "✓ 构建安装完成"
+else
+    echo "✗ 构建安装失败（退出码 $STATUS）"
+fi
+{tail}"#,
+        header = script_header("Flutter Android 构建安装", project, device),
+        tail = tail_hint(),
+    )
+}
+
+/// iOS Flutter 使用 profile 模式：
+/// - debug 包必须由 `flutter run` 启动，而 flutter run 的 mDNS/VM service 发现
+///   需要 macOS「本地网络」权限，否则报 "Flutter could not access the local network"；
+/// - profile 包是 AOT 构建，可以由 devicectl 直接安装并启动，也能随时从桌面点开。
+fn flutter_ios_script(project: &Path, device: &str) -> String {
+    format!(
+        r#"{header}if ! command -v flutter >/dev/null 2>&1; then
+    echo "✗ 未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH"
+    {tail}
+    exit 1
+fi
+
+echo "使用 profile 模式构建（iOS debug 包只能由 flutter 工具启动）..."
+flutter build ios --profile
+STATUS=$?
+if [ $STATUS -ne 0 ]; then
+    echo ""
+    echo "✗ 构建失败（退出码 $STATUS）"
+    {tail}
+    exit $STATUS
+fi
+
+APP="build/ios/iphoneos/Runner.app"
+if [ ! -d "$APP" ]; then
+    APP=$(find build/ios/iphoneos -maxdepth 1 -name '*.app' -type d 2>/dev/null | head -n 1)
+fi
+if [ -z "$APP" ]; then
+    echo "✗ 未找到 .app 构建产物"
+    {tail}
+    exit 1
+fi
+
+{install_launch}"#,
+        header = script_header("Flutter iOS 构建安装", project, device),
+        tail = tail_hint(),
+        install_launch = ios_install_launch_tail(),
+    )
+}
+
+fn android_script(project: &Path, device: &str) -> String {
+    format!(
+        r#"{header}if [ -f ./gradlew ]; then
+    ANDROID_SERIAL="$DEVICE" sh ./gradlew installDebug
+elif command -v gradle >/dev/null 2>&1; then
+    ANDROID_SERIAL="$DEVICE" gradle installDebug
+else
+    echo "✗ 未找到 Gradle（缺少 ./gradlew 或 gradle 命令）"
+    false
+fi
+STATUS=$?
+echo ""
+if [ $STATUS -eq 0 ]; then
+    echo "✓ 构建安装完成"
+else
+    echo "✗ 构建安装失败（退出码 $STATUS）"
+fi
+{tail}"#,
+        header = script_header("Android 原生构建安装", project, device),
+        tail = tail_hint(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn ios_script(project: &Path, device: &str) -> String {
+    format!(
+        r#"{header}if ! command -v xcodebuild >/dev/null 2>&1; then
+    echo "✗ 未找到 xcodebuild，请安装 Xcode"
+    {tail}
+    exit 1
+fi
+
+WORKSPACE=$(ls -d ./*.xcworkspace 2>/dev/null | head -n 1)
+PROJECT=$(ls -d ./*.xcodeproj 2>/dev/null | head -n 1)
+if [ -n "$WORKSPACE" ]; then
+    TARGET_FLAG="-workspace"
+    TARGET="$WORKSPACE"
+elif [ -n "$PROJECT" ]; then
+    TARGET_FLAG="-project"
+    TARGET="$PROJECT"
+else
+    echo "✗ 当前目录未找到 .xcworkspace / .xcodeproj"
+    {tail}
+    exit 1
+fi
+
+SCHEME=$(xcodebuild -list "$TARGET_FLAG" "$TARGET" 2>/dev/null | awk '/Schemes:/{{f=1; next}} f && NF {{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}}')
+if [ -z "$SCHEME" ]; then
+    SCHEME=$(basename "$TARGET")
+    SCHEME=${{SCHEME%.xcworkspace}}
+    SCHEME=${{SCHEME%.xcodeproj}}
+fi
+
+echo "工程: $TARGET"
+echo "Scheme: $SCHEME"
+echo ""
+xcodebuild "$TARGET_FLAG" "$TARGET" -scheme "$SCHEME" -configuration Debug \
+    -destination "id=$DEVICE" -derivedDataPath build -allowProvisioningUpdates build
+STATUS=$?
+if [ $STATUS -ne 0 ]; then
+    echo ""
+    echo "✗ 构建失败（退出码 $STATUS）"
+    {tail}
+    exit $STATUS
+fi
+
+APP=$(find build/Build/Products/Debug-iphoneos -maxdepth 1 -name '*.app' -type d 2>/dev/null | head -n 1)
+if [ -z "$APP" ]; then
+    echo "✗ 未找到 .app 构建产物"
+    {tail}
+    exit 1
+fi
+
+{install_launch}"#,
+        header = script_header("iOS 原生构建安装", project, device),
+        tail = tail_hint(),
+        install_launch = ios_install_launch_tail(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ftree-test-mobile-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parses_adb_device_list() {
+        let out = "List of devices attached\n\
+                   WGWWKNLZWKYDOBHY\tdevice\n\
+                   emulator-5554\tdevice\n\
+                   unauthorized-device\tunauthorized\n\
+                   offline-device\toffline\n";
+        assert_eq!(
+            parse_adb_devices(out).as_deref(),
+            Some("WGWWKNLZWKYDOBHY")
+        );
+        assert_eq!(parse_adb_devices("List of devices attached\n\n"), None);
+        assert_eq!(parse_adb_devices("unauthorized-device\tunauthorized\n"), None);
+    }
+
+    #[test]
+    fn parses_devicectl_connected_physical_device() {
+        let out = "\
+Name                Hostname   Identifier                                    State       Model                            Reality
+-----------------   --------   -------------------------------------------   ---------   ------------------------------   ---------
+iPhone                         00008101-000508211A78001E (UDID)              connected   iPhone 12 mini (iPhone13,1)      physical
+iPhone 16          F9C8BB9C-E5A8-4687-892D-B1153B605DE9 (UDID)            shutdown    iPhone 16 (iPhone17,3)           simulated
+";
+        assert_eq!(
+            parse_devicectl_devices(out).as_deref(),
+            Some("00008101-000508211A78001E")
+        );
+        // 模拟器/未连接设备不参与
+        let only_sim = "iPhone 16  F9C8BB9C-E5A8-4687-892D-B1153B605DE9 (UDID)  shutdown  iPhone 16  simulated\n";
+        assert_eq!(parse_devicectl_devices(only_sim), None);
+    }
+
+    #[test]
+    fn parses_xctrace_devices_section() {
+        let out = "\
+== Devices ==
+macmini (1BDBE5D3-5085-532D-989B-2BFC2FD59890)
+iPhone (27.0.1) (00008101-000508211A78001E)
+
+== Simulators ==
+iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
+";
+        assert_eq!(
+            parse_xctrace_devices(out).as_deref(),
+            Some("00008101-000508211A78001E")
+        );
+        assert_eq!(parse_xctrace_devices("== Devices ==\nmacmini (abc)\n"), None);
+    }
+
+    #[test]
+    fn generated_scripts_are_valid_bash() {
+        let project = Path::new("/tmp/ftree project");
+        let mut scripts = vec![
+            flutter_android_script(project, "device-1"),
+            flutter_ios_script(project, "device-1"),
+            android_script(project, "device-1"),
+        ];
+        #[cfg(target_os = "macos")]
+        scripts.push(ios_script(project, "00008101-000508211A78001E"));
+
+        for script in scripts {
+            let out = std::process::Command::new("bash")
+                .args(["-n", "-c", &script])
+                .output()
+                .expect("bash 不可用");
+            assert!(
+                out.status.success(),
+                "生成的脚本语法错误:\n{}\n--- script ---\n{script}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// 用伪造的 flutter 命令执行脚本，返回 (调用参数日志, 脚本输出)。
+    #[cfg(unix)]
+    fn run_with_fake_flutter(script: &str, tag: &str) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = temp_dir(&format!("{tag}-bin"));
+        let log_dir = temp_dir(&format!("{tag}-log"));
+        let log = log_dir.join("calls.log");
+
+        let flutter = bin.join("flutter");
+        std::fs::write(
+            &flutter,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&flutter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+
+        // 末尾的 read 在 stdin 为 /dev/null 时返回 1（EOF），不影响命令校验
+        assert!(
+            out.stderr.is_empty(),
+            "脚本执行报错:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+
+        let _ = std::fs::remove_dir_all(&bin);
+        let _ = std::fs::remove_dir_all(&log_dir);
+        (calls, stdout)
+    }
+
+    /// 端到端校验 Flutter Android 脚本的命令顺序：必须先 build 再 install
+    /// （`flutter install` 不会自动构建）。
+    #[cfg(unix)]
+    #[test]
+    fn flutter_android_script_builds_then_installs() {
+        let project = temp_dir("flutter-android");
+        let script = flutter_android_script(&project, "device-1");
+        let (calls, stdout) = run_with_fake_flutter(&script, "flutter-android");
+
+        assert_eq!(
+            calls,
+            "build apk --debug\ninstall --debug -d device-1\n"
+        );
+        assert!(stdout.contains("✓ 构建安装完成"), "输出: {stdout}");
+
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// iOS 使用 profile 模式构建，再由 devicectl 安装并启动：
+    /// - debug 包会提示 "Flutter App can only be launched from flutter tooling"；
+    /// - flutter run 又依赖 macOS 本地网络权限做 mDNS 发现。
+    #[cfg(unix)]
+    #[test]
+    fn flutter_ios_script_builds_installs_and_launches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = temp_dir("flutter-ios");
+        let bin = temp_dir("flutter-ios-bin");
+        let log_dir = temp_dir("flutter-ios-log");
+        let log = log_dir.join("calls.log");
+
+        let write_exec = |name: &str, body: String| {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // 模拟 flutter build ios --profile 产出 .app
+        write_exec(
+            "flutter",
+            format!(
+                "#!/bin/sh\necho \"flutter $@\" >> '{}'\n\
+                 if [ \"$1\" = build ] && [ \"$2\" = ios ]; then\n\
+                 mkdir -p build/ios/iphoneos/Runner.app\n\
+                 echo '<plist/>' > build/ios/iphoneos/Runner.app/Info.plist\n\
+                 fi\nexit 0\n",
+                log.display()
+            ),
+        );
+        // devicectl 的 version / install / launch 全部成功并记录
+        write_exec(
+            "xcrun",
+            format!(
+                "#!/bin/sh\necho \"xcrun $@\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        );
+        // Bundle ID 读取
+        write_exec("plutil", "#!/bin/sh\necho com.example.demo\n".to_string());
+
+        let script = flutter_ios_script(&project, "device-1");
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+
+        assert!(
+            out.stderr.is_empty(),
+            "脚本执行报错:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "flutter build ios --profile\n\
+             xcrun devicectl --version\n\
+             xcrun devicectl device install app --device device-1 build/ios/iphoneos/Runner.app\n\
+             xcrun devicectl device process launch --terminate-existing --device device-1 com.example.demo\n"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("✓ 构建、安装并启动完成"),
+            "输出: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&bin);
+        let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn detects_flutter_project_from_nested_dir() {
+        let root = temp_dir("flutter");
+        std::fs::create_dir_all(root.join("lib/src")).unwrap();
+        std::fs::create_dir_all(root.join("android")).unwrap();
+        std::fs::write(
+            root.join("pubspec.yaml"),
+            "name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+
+        let nested = root.join("lib/src");
+        assert_eq!(
+            find_project_root(&nested, &root, is_flutter_project),
+            Some(root.clone())
+        );
+
+        // 纯 Dart 包不算 Flutter 项目
+        std::fs::write(root.join("pubspec.yaml"), "name: demo\ndependencies:\n  path: ^1.9.0\n")
+            .unwrap();
+        assert_eq!(find_project_root(&nested, &root, is_flutter_project), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_native_android_project() {
+        let root = temp_dir("android");
+        std::fs::create_dir_all(root.join("app/src/main")).unwrap();
+        std::fs::write(root.join("settings.gradle.kts"), "include(\":app\")\n").unwrap();
+        std::fs::write(
+            root.join("app/build.gradle.kts"),
+            "plugins { id(\"com.android.application\") }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("app/src/main/AndroidManifest.xml"), "<manifest/>").unwrap();
+
+        let nested = root.join("app/src/main");
+        assert_eq!(
+            find_android_project_root(&nested, &root),
+            Some(root.clone())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_native_ios_project() {
+        let root = temp_dir("ios");
+        std::fs::create_dir_all(root.join("Demo.xcodeproj")).unwrap();
+        std::fs::create_dir_all(root.join("Sources")).unwrap();
+
+        let nested = root.join("Sources");
+        assert_eq!(
+            find_project_root(&nested, &root, is_ios_project),
+            Some(root.clone())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

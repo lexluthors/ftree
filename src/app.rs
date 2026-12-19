@@ -11,9 +11,10 @@ use ratatui::Terminal;
 
 use crate::clipboard::Clipboard;
 use crate::config::Template;
+use crate::mobile;
 use crate::templates;
 use crate::tree::Tree;
-use crate::ui::BTN_W;
+use crate::ui::{BTN_W, MENU_W, MORE_MENU_H};
 use crate::watcher::FsWatcher;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,6 +22,7 @@ pub enum Mode {
     Browse,
     Picker,
     GitMenu,
+    MoreMenu,
     ActionMenu,
 }
 
@@ -52,6 +54,7 @@ pub struct App {
     pub toast: Option<(String, Instant)>,
     pub picker_index: usize,
     pub git_menu_index: usize,
+    pub more_menu_index: usize,
     pub action_menu_index: usize,
     pub hover: Option<(u16, u16)>,
     /// 最后一帧渲染时的终端尺寸（鼠标命中判断用）
@@ -87,6 +90,7 @@ impl App {
             toast: None,
             picker_index: 0,
             git_menu_index: 0,
+            more_menu_index: 0,
             action_menu_index: 0,
             hover: None,
             screen: (0, 0),
@@ -192,6 +196,15 @@ impl App {
                 Enter => self.git_menu_apply(),
                 _ => {}
             },
+            Mode::MoreMenu => match key.code {
+                Up | Char('k') => {
+                    self.more_menu_index = (self.more_menu_index + 1) % 2
+                }
+                Down | Char('j') => self.more_menu_index = (self.more_menu_index + 1) % 2,
+                Esc | Char('q') => self.mode = Mode::Browse,
+                Enter => self.more_menu_apply(),
+                _ => {}
+            },
             Mode::Picker => match key.code {
                 Up | Char('k') => {
                     self.picker_index =
@@ -265,6 +278,10 @@ impl App {
                     self.git_menu_mouse_click(col, row);
                     return;
                 }
+                if self.mode == Mode::MoreMenu {
+                    self.more_menu_mouse_click(col, row);
+                    return;
+                }
                 if self.mode == Mode::ActionMenu {
                     self.action_menu_mouse_click(col, row);
                     return;
@@ -327,7 +344,7 @@ impl App {
         }
 
         // Git 菜单的尺寸和位置（与 draw_git_menu 保持一致）
-        let menu_w = 40u16.min(w.saturating_sub(2));
+        let menu_w = MENU_W.min(w.saturating_sub(2));
         let menu_h = 10u16.min(h.saturating_sub(4));
         let menu_x = w / 2 - menu_w / 2;
         let menu_y = h / 2 - menu_h / 2;
@@ -335,11 +352,39 @@ impl App {
         // 检查点击是否在菜单区域内
         if col >= menu_x && col < menu_x + menu_w && row >= menu_y && row < menu_y + menu_h {
             // 计算点击的是哪个菜单项（菜单项从 menu_y + 1 开始）
-            let item_row = row.saturating_sub(menu_y + 1);
-            if item_row < 4 {
-                // 有 4 个菜单项
-                self.git_menu_index = item_row as usize;
-                self.git_menu_apply();
+            if row > menu_y {
+                let item_row = row - menu_y - 1;
+                if item_row < 4 {
+                    // 有 4 个菜单项
+                    self.git_menu_index = item_row as usize;
+                    self.git_menu_apply();
+                }
+            }
+        } else {
+            // 点击菜单外部，关闭菜单
+            self.mode = Mode::Browse;
+        }
+    }
+
+    fn more_menu_mouse_click(&mut self, col: u16, row: u16) {
+        let (w, h) = self.screen;
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        // 「更多」菜单的尺寸和位置（与 draw_more_menu 保持一致）
+        let menu_w = MENU_W.min(w.saturating_sub(2));
+        let menu_h = MORE_MENU_H.min(h.saturating_sub(4));
+        let menu_x = w / 2 - menu_w / 2;
+        let menu_y = h / 2 - menu_h / 2;
+
+        if col >= menu_x && col < menu_x + menu_w && row >= menu_y && row < menu_y + menu_h {
+            if row > menu_y {
+                let item_row = row - menu_y - 1;
+                if item_row < 2 {
+                    self.more_menu_index = item_row as usize;
+                    self.more_menu_apply();
+                }
             }
         } else {
             // 点击菜单外部，关闭菜单
@@ -360,14 +405,14 @@ impl App {
         if col >= btn_zone_start && col < w {
             let off = col - btn_zone_start;
             self.tree.cursor = vis_row;
-            // 按钮热区：[复制]6 / 1 / [cd]4 / 1 / [终端]6 / 1 / [打开]6 / 1 / [yolo]6 / 1 / [Git]5 = 39
+            // 按钮热区：[复制]6 / 1 / [更多]6 / 1 / [终端]6 / 1 / [打开]6 / 1 / [yolo]6 / 1 / [Git]5(+1) = 41
             let btn = match off {
                 0..=5 => 1,     // [复制]
-                7..=10 => 2,    // [cd]
-                12..=17 => 3,   // [终端]
-                19..=24 => 4,   // [打开]
-                26..=31 => 5,   // [yolo]
-                33..=38 => 6,   // [Git]
+                7..=12 => 2,    // [更多]
+                14..=19 => 3,   // [终端]
+                21..=26 => 4,   // [打开]
+                28..=33 => 5,   // [yolo]
+                35..=40 => 6,   // [Git]
                 _ => return,    // 间隔区点击忽略
             };
             self.do_row_button(btn);
@@ -422,7 +467,7 @@ impl App {
                     Err(e) => self.set_toast(format!("复制失败: {e}")),
                 }
             }
-            2 => self.copy_cd(),
+            2 => self.open_more_menu(),
             3 => self.open_terminal(),
             4 => self.open_file_manager(),
             5 => self.open_yolo(),
@@ -1125,6 +1170,37 @@ pause
         }
     }
 
+    // ---------- 更多操作 ----------
+
+    fn open_more_menu(&mut self) {
+        self.more_menu_index = 0;
+        self.mode = Mode::MoreMenu;
+    }
+
+    /// 构建并安装到移动设备：
+    /// 项目类型、设备连接情况、构建脚本都由 mobile 模块负责，
+    /// 这里只负责把脚本放进系统终端执行（构建耗时，不能阻塞 TUI）。
+    fn more_menu_apply(&mut self) {
+        let target = match self.more_menu_index {
+            0 => mobile::MobileTarget::Android,
+            1 => mobile::MobileTarget::Ios,
+            _ => return,
+        };
+        self.mode = Mode::Browse;
+
+        let Some(term) = self.terminal.clone() else {
+            self.set_toast("未检测到可用终端");
+            return;
+        };
+
+        let dir = self.tree.cursor_dir();
+        let root = self.tree.root.path.clone();
+        match mobile::prepare(target, &dir, &root) {
+            Ok(plan) => self.run_in_terminal(&term, &plan.dir, &plan.script, plan.label),
+            Err(msg) => self.set_toast(msg),
+        }
+    }
+
     // ---------- Git 操作 ----------
 
     fn open_git_menu(&mut self) {
@@ -1670,16 +1746,18 @@ read
         let is_dir = node.is_dir();
         let installable = is_installable(&node.path);
         let options = Self::action_menu_options(runnable, is_dir, installable);
-        let menu_w = 40u16.min(w.saturating_sub(2));
+        let menu_w = MENU_W.min(w.saturating_sub(2));
         let menu_h = (options.len() as u16 + 4).min(h.saturating_sub(4));
         let menu_x = w / 2 - menu_w / 2;
         let menu_y = h / 2 - menu_h / 2;
 
         if col >= menu_x && col < menu_x + menu_w && row >= menu_y && row < menu_y + menu_h {
-            let item_row = row.saturating_sub(menu_y + 1);
-            if (item_row as usize) < options.len() {
-                self.action_menu_index = item_row as usize;
-                self.action_menu_apply();
+            if row > menu_y {
+                let item_row = row - menu_y - 1;
+                if (item_row as usize) < options.len() {
+                    self.action_menu_index = item_row as usize;
+                    self.action_menu_apply();
+                }
             }
         } else {
             self.mode = Mode::Browse;
@@ -2288,6 +2366,24 @@ mod tests {
         assert_eq!(app.tree.visible.len(), 5);
         click(&mut app, 2, 2); // 300ms 内第二击 → 双击：目录行无额外动作
         assert_eq!(app.tree.visible.len(), 5, "双击不应把目录收缩回去");
+    }
+
+    #[test]
+    fn more_button_opens_menu_and_esc_closes() {
+        let (_d, mut app) = fixture();
+        app.screen = (80, 24);
+        // 根目录行 y=1；[更多] 起点 = 宽度 - BTN_W + 7
+        click(&mut app, 80 - BTN_W + 7, 1);
+        assert_eq!(app.mode, Mode::MoreMenu);
+        assert_eq!(app.more_menu_index, 0);
+
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(app.more_menu_index, 1);
+        app.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(app.more_menu_index, 0);
+
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Browse);
     }
 
     #[test]

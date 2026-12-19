@@ -6,17 +6,22 @@ use ratatui::Frame;
 use crate::app::{App, Mode};
 use crate::tree::NodeKind;
 
-/// 右侧按钮区总宽：[复制]6 + 1 + [cd]4 + 1 + [终端]6 + 1 + [打开]6 + 1 + [yolo]6 + 1 + [Git]5 = 39
-pub const BTN_W: u16 = 39;
+/// 右侧按钮区总宽：[复制]6 + 1 + [更多]6 + 1 + [终端]6 + 1 + [打开]6 + 1 + [yolo]6 + 1 + [Git]5 = 40（末尾再留 1 列，热区总宽 41）
+pub const BTN_W: u16 = 41;
 pub const BTN1_LEN: u16 = 6;  // [复制]
-pub const BTN2_LEN: u16 = 4;  // [cd]
+pub const BTN2_LEN: u16 = 6;  // [更多]
 pub const BTN3_LEN: u16 = 6;  // [终端]
 pub const BTN4_LEN: u16 = 6;  // [打开]
 pub const BTN5_LEN: u16 = 6;  // [yolo]
 pub const BTN6_LEN: u16 = 5;  // [Git]
 
+/// 弹层菜单统一宽度
+pub const MENU_W: u16 = 40;
+/// 「更多」菜单高度：标题 + 2 个选项 + 提示 + 上下边框
+pub const MORE_MENU_H: u16 = 8;
+
 const BTN1: &str = "[复制]";
-const BTN2: &str = "[cd]";
+const BTN2: &str = "[更多]";
 const BTN3: &str = "[终端]";
 const BTN4: &str = "[打开]";
 const BTN5: &str = "[yolo]";
@@ -101,6 +106,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_git_menu(buf, app, area);
     }
 
+    // ---- 更多操作菜单弹层 ----
+    if app.mode == Mode::MoreMenu {
+        draw_more_menu(buf, app, area);
+    }
+
     // ---- 操作菜单弹层 ----
     if app.mode == Mode::ActionMenu {
         draw_action_menu(buf, app, area);
@@ -163,18 +173,18 @@ fn render_row(buf: &mut Buffer, app: &mut App, row: usize, y: u16, text_w: usize
 
     buf.set_stringn(0, y, &text, text_w, style);
 
-    // 行右侧按钮：[复制]6 + 1 + [cd]4 + 1 + [终端]6 + 1 + [打开]6 + 1 + [yolo]6 + 1 + [Git]5 = 39
+    // 行右侧按钮：[复制]6 + 1 + [更多]6 + 1 + [终端]6 + 1 + [打开]6 + 1 + [yolo]6 + 1 + [Git]5(+1) = 41
     let btn_style = if is_cursor || hovered {
         Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::DarkGray)
     };
     buf.set_stringn(btn_x, y, BTN1, BTN1_LEN as usize, btn_style);        // [复制]
-    buf.set_stringn(btn_x + 7, y, BTN2, BTN2_LEN as usize, btn_style);    // [cd]
-    buf.set_stringn(btn_x + 12, y, BTN3, BTN3_LEN as usize, btn_style);   // [终端]
-    buf.set_stringn(btn_x + 19, y, BTN4, BTN4_LEN as usize, btn_style);   // [打开]
-    buf.set_stringn(btn_x + 26, y, BTN5, BTN5_LEN as usize, btn_style);   // [yolo]
-    buf.set_stringn(btn_x + 33, y, BTN6, BTN6_LEN as usize, btn_style);   // [Git]
+    buf.set_stringn(btn_x + 7, y, BTN2, BTN2_LEN as usize, btn_style);    // [更多]
+    buf.set_stringn(btn_x + 14, y, BTN3, BTN3_LEN as usize, btn_style);   // [终端]
+    buf.set_stringn(btn_x + 21, y, BTN4, BTN4_LEN as usize, btn_style);   // [打开]
+    buf.set_stringn(btn_x + 28, y, BTN5, BTN5_LEN as usize, btn_style);   // [yolo]
+    buf.set_stringn(btn_x + 35, y, BTN6, BTN6_LEN as usize, btn_style);   // [Git]
 }
 
 fn draw_picker(buf: &mut Buffer, app: &App, area: Rect) {
@@ -263,78 +273,61 @@ fn draw_picker(buf: &mut Buffer, app: &App, area: Rect) {
 }
 
 fn draw_git_menu(buf: &mut Buffer, app: &App, area: Rect) {
-    let w = 40u16.min(area.width - 2);
-    let h = 10u16.min(area.height.saturating_sub(4));
-    let x = area.x + area.width / 2 - w / 2;
-    let y = area.y + area.height / 2 - h / 2;
-
-    // 清空弹层区域
-    for yy in y..y + h {
-        for xx in x..x + w {
-            buf[(xx, yy)].reset();
-        }
-    }
-
-    // 边框
-    let hline = "─".repeat((w - 2) as usize);
-    let style = Style::default().fg(Color::Cyan);
-    buf.set_string(x, y, &format!("┌{hline}┐"), style);
-    buf.set_string(x, y + h - 1, &format!("└{hline}┘"), style);
-    for yy in (y + 1)..(y + h - 1) {
-        let cell = buf.cell_mut((x, yy)).unwrap();
-        cell.set_symbol("│").set_style(style);
-        let cell = buf.cell_mut((x + w - 1, yy)).unwrap();
-        cell.set_symbol("│").set_style(style);
-    }
-
-    // 标题
-    let title = " Git 操作 ";
-    let tx = x + ((w as usize).saturating_sub(title.len() * 2) / 2) as u16;
-    buf.set_stringn(tx, y, title, w as usize, Style::default().add_modifier(Modifier::BOLD));
-
-    // 菜单选项
     let options = [
         "1. Share on GitHub",
         "2. git pull",
         "3. git commit",
         "4. git push",
     ];
+    draw_menu(buf, area, " Git 操作 ", &options, app.git_menu_index, 10);
+}
 
-    for (i, opt) in options.iter().enumerate() {
-        if i as u16 >= h - 4 {
-            break;
-        }
-        let (sym, is_cur) = if i == app.git_menu_index {
-            ("▶ ", true)
-        } else {
-            ("  ", false)
-        };
-        let text = format!("{}{}", sym, opt);
-        let mut st = Style::default();
-        if is_cur {
-            st = st.bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD);
-        }
-        buf.set_stringn(x + 1, y + 1 + i as u16, &text, (w - 2) as usize, st);
-    }
-
-    // 底部提示
-    buf.set_stringn(
-        x + 1,
-        y + h - 2,
-        "↑/↓ 选择  Enter 执行  Esc 返回",
-        (w - 2) as usize,
-        Style::default().fg(Color::DarkGray),
+fn draw_more_menu(buf: &mut Buffer, app: &App, area: Rect) {
+    let options = [
+        "1. 构建安装到安卓设备",
+        "2. 构建安装到 iOS 设备",
+    ];
+    draw_menu(
+        buf,
+        area,
+        " 更多操作 ",
+        &options,
+        app.more_menu_index,
+        MORE_MENU_H,
     );
 }
 
 fn draw_action_menu(buf: &mut Buffer, app: &App, area: Rect) {
-    let w = 40u16.min(area.width - 2);
     let node = app.tree.cursor_node();
     let runnable = crate::app::is_runnable(&node.path);
     let is_dir = node.is_dir();
     let installable = crate::app::is_installable(&node.path);
     let options = App::action_menu_options(runnable, is_dir, installable);
     let h = (options.len() as u16 + 4).min(area.height.saturating_sub(4));
+    draw_menu(
+        buf,
+        area,
+        " 操作 ",
+        &options,
+        app.action_menu_index,
+        h,
+    );
+}
+
+/// 通用居中菜单弹层（Git / 更多 / 右键操作共用）。
+fn draw_menu<T: AsRef<str>>(
+    buf: &mut Buffer,
+    area: Rect,
+    title: &str,
+    options: &[T],
+    selected: usize,
+    height: u16,
+) {
+    let w = MENU_W.min(area.width.saturating_sub(2));
+    let h = height.min(area.height.saturating_sub(4));
+    if w < 2 || h < 4 {
+        return;
+    }
     let x = area.x + area.width / 2 - w / 2;
     let y = area.y + area.height / 2 - h / 2;
 
@@ -357,22 +350,22 @@ fn draw_action_menu(buf: &mut Buffer, app: &App, area: Rect) {
         cell.set_symbol("│").set_style(style);
     }
 
-    // 标题
-    let title = " 操作 ";
-    let tx = x + ((w as usize).saturating_sub(title.len() * 2) / 2) as u16;
-    buf.set_stringn(tx, y, title, w as usize, Style::default().add_modifier(Modifier::BOLD));
+    // 标题（按显示宽度居中）
+    let tx = x + ((w as usize).saturating_sub(unicode_width(title)) / 2) as u16;
+    let title_w = (x + w).saturating_sub(tx) as usize;
+    buf.set_stringn(tx, y, title, title_w, Style::default().add_modifier(Modifier::BOLD));
 
     // 菜单选项
     for (i, opt) in options.iter().enumerate() {
-        if i as u16 >= h - 4 {
+        if i as u16 >= h.saturating_sub(4) {
             break;
         }
-        let (sym, is_cur) = if i == app.action_menu_index {
+        let (sym, is_cur) = if i == selected {
             ("▶ ", true)
         } else {
             ("  ", false)
         };
-        let text = format!("{}{}", sym, opt);
+        let text = format!("{}{}", sym, opt.as_ref());
         let mut st = Style::default();
         if is_cur {
             st = st.bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD);

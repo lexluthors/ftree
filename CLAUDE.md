@@ -35,6 +35,9 @@ The application follows a classic TUI event loop pattern:
 - **app.rs**: Central state machine with two modes:
   - `Mode::Browse`: Normal tree navigation
   - `Mode::Picker`: Template selection modal
+  - `Mode::GitMenu`: Git operation menu (Git button)
+  - `Mode::MoreMenu`: More menu (「更多」button) — build & install to Android/iOS
+  - `Mode::ActionMenu`: Right-click context menu
   
   Handles keyboard/mouse events, clipboard operations, and external terminal/file manager launching. The event loop drains crossterm's queue with 1ms poll to work around an event loss bug in crossterm 0.28.
 
@@ -53,7 +56,7 @@ The application follows a classic TUI event loop pattern:
 
 - **ui.rs**: Rendering with ratatui. Layout:
   - Top: Status bar (root path, selection count, hidden file toggle)
-  - Middle: Tree rows with right-side button hotzones `[复制] [cd] [终端] [打开]` (total width `BTN_W = 25`)
+  - Middle: Tree rows with right-side button hotzones `[复制] [更多] [终端] [打开] [yolo] [Git]` (total width `BTN_W = 41`)
   - Bottom: Toast notifications or keybinding hints
   - Modal: Picker overlay for template selection
 
@@ -63,6 +66,11 @@ The application follows a classic TUI event loop pattern:
   - `quote()`: POSIX shell quoting with single-quote escaping
 
 - **config.rs**: Loads templates from `~/.config/ftree/templates.toml`, writes defaults on first run.
+
+- **mobile.rs**: Mobile build & install behind the 「更多」button.
+  - Detects Flutter (`pubspec.yaml` depends on the flutter SDK), native Android (Gradle + `com.android` / `AndroidManifest.xml`) and native iOS (`.xcworkspace` / `.xcodeproj`), walking up from the cursor directory but never above the tree root.
+  - Device checks run before opening a terminal (with timeout): `adb devices` for Android; `xcrun devicectl list devices` with an `xctrace` fallback on macOS for iOS. No connected device → toast only.
+  - Runs the build in the system terminal: Flutter Android → `flutter build apk --debug` then `flutter install --debug -d <id>` (install alone does not build); Flutter iOS → `flutter build ios --profile`, then `xcrun devicectl device install` + `xcrun devicectl device process launch` (iOS debug builds may only be launched by Flutter tooling, and `flutter run` needs macOS Local Network permission for mDNS VM-service discovery, so profile is used); native Android → `./gradlew installDebug` with `ANDROID_SERIAL`; native iOS → `xcodebuild build`, `xcrun devicectl device install`, then `xcrun devicectl device process launch`. iOS is macOS-only.
 
 - **clipboard.rs**: Detects X11 / Wayland / macOS and writes text (`set`) or files (`set_files`).
   - Text: spawns `xclip` (X11) / `wl-copy` (Wayland) / `pbcopy` (macOS) and writes to stdin; the process stays alive to own the selection.
@@ -119,7 +127,8 @@ Defaults are written on first run if the file doesn't exist.
 - **crossterm 0.28**: Terminal manipulation and event handling
 - **serde + toml**: Configuration parsing
 - **notify 8**: File system watching (FSEvents / inotify)
-- **x11rb 0.13 + libc 0.2** (Linux only, `[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]`): the clipboard daemon's X11 connection and `fork`/`setsid`
+- **libc 0.2** (all Unix): `setsid` when detaching terminal/clipboard child processes
+- **x11rb 0.13** (Linux only, `[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]`): the clipboard daemon's X11 connection
 
 ## Platform Notes
 

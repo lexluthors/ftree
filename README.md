@@ -11,6 +11,7 @@
 - 📎 **复制文件** - 右键复制文件/目录，可直接粘贴到文件管理器和微信、QQ
 - 🔧 **命令拼接** - 使用模板生成 ffmpeg/cat/tar/scp 等命令
 - 🖥️ **快速打开** - 一键打开终端或系统文件管理器
+- 📱 **一键构建安装** - 「更多」菜单自动识别 Flutter / 原生项目，构建并安装到已连接的 Android / iOS 设备
 - 🤖 **Claude Code yolo** - 快速启动 Claude Code yolo 模式
 - ⚙️ **可配置模板** - 自定义命令模板（~/.config/ftree/templates.toml）
 
@@ -38,10 +39,10 @@ ff --hidden     # 显示隐藏文件
 
 ```
 ~/lexWorkSpace/                        ← 顶部状态栏
-▼ lexWorkSpace/                [复制] [cd] [终端] [打开] [yolo]
-  ├─ docs/                     [复制] [cd] [终端] [打开] [yolo]
-  ├─ video/a.mp4               [复制] [cd] [终端] [打开] [yolo]
-  └─ install.sh                [复制] [cd] [终端] [打开] [yolo]
+▼ lexWorkSpace/                [复制] [更多] [终端] [打开] [yolo] [Git]
+  ├─ docs/                     [复制] [更多] [终端] [打开] [yolo] [Git]
+  ├─ video/a.mp4               [复制] [更多] [终端] [打开] [yolo] [Git]
+  └─ install.sh                [复制] [更多] [终端] [打开] [yolo] [Git]
 ──────────────────────────────────────────────────────────
 ↑/↓ 移动  [空格]选中  [c]复制  [C]拼接命令  [t]隐藏  [q]退出
 ```
@@ -71,7 +72,7 @@ ff --hidden     # 显示隐藏文件
 | 点击文件行 | 选中/取消选中 |
 | 滚轮 | 上下滚动 |
 | 点击 `[复制]` 按钮 | 复制该行路径 |
-| 点击 `[cd]` 按钮 | 复制 `cd <该行所在目录>` 命令 |
+| 点击 `[更多]` 按钮 | 打开菜单：构建安装到安卓设备 / iOS 设备 |
 | 点击 `[终端]` 按钮 | 在该目录打开系统终端 |
 | 点击 `[打开]` 按钮 | 在系统文件管理器中打开该目录 |
 | 点击 `[yolo]` 按钮 | 在该目录启动 Claude Code yolo 模式 |
@@ -105,9 +106,21 @@ ff --hidden     # 显示隐藏文件
 
 ### 复制 cd 命令
 
-- **键盘 `d`** 或 **鼠标 `[cd]`**：复制 `cd <路径>` 命令
+- **键盘 `d`**：复制 `cd <路径>` 命令
 - 路径包含空格时自动添加引号
 - 示例：`cd /home/lex/projects/my-app`
+
+### 构建安装到移动设备
+
+- 点击行右侧 `[更多]`，选择「1. 构建安装到安卓设备」或「2. 构建安装到 iOS 设备」
+- 自动识别项目类型并安装、启动：
+  - **Flutter Android** → `flutter build apk --debug` + `flutter install --debug -d <设备>`
+  - **Flutter iOS** → `flutter build ios --profile` + `xcrun devicectl device install` + 自动启动（iOS debug 包只能由 Flutter 工具启动，直接点桌面图标会提示 “Flutter App can only be launched from flutter tooling”，所以这里用 profile 构建；也避免了 `flutter run` 依赖的 macOS 本地网络权限）
+  - **原生 Android** → `./gradlew installDebug`（自动绑定 `ANDROID_SERIAL`）
+  - **原生 iOS** → `xcodebuild build` + `xcrun devicectl device install` + 自动启动
+- 构建在系统终端中执行，耗时过程不会阻塞 ftree
+- 未连接设备时直接在底部提示，不会打开终端
+- Android 需要 `adb`；iOS 构建安装仅支持 macOS，并需要 Xcode
 
 ### 打开终端
 
