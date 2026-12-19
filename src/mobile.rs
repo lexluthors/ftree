@@ -7,7 +7,9 @@
 //!     "Flutter App can only be launched from flutter tooling"；而 `flutter run`
 //!     又依赖 macOS「本地网络」权限做 mDNS 发现。profile 是 AOT 构建，
 //!     可由 devicectl 直接安装并启动，之后也能随时从桌面打开）
-//! - 原生 Android：Gradle `installDebug`（通过 ANDROID_SERIAL 绑定设备）
+//! - 原生 Android：定位 application 模块与 flavor，执行 `:module:install<Variant>Debug`
+//!   （避免根级 `installDebug` 误跑各 library 的 androidTest 任务），
+//!   安装后通过 `adb shell monkey` 启动
 //! - 原生 iOS：`xcodebuild ... build` + `xcrun devicectl device install`
 //!   + `xcrun devicectl device process launch`（安装后自动启动）
 //!
@@ -225,26 +227,50 @@ fn android_device() -> Result<String, String> {
     if !has_command("adb") {
         return Err("未检测到 adb，请安装 Android SDK Platform Tools".to_string());
     }
-    match read_cmd_with_timeout("adb", &["devices"], DEVICE_TIMEOUT) {
-        Some(out) => parse_adb_devices(&out).ok_or_else(|| {
-            "未检测到已连接的安卓设备，请连接设备并开启 USB 调试（手机端需授权）".to_string()
-        }),
-        None => Err("检测安卓设备超时，请检查 adb 是否正常工作".to_string()),
+    let Some(out) = read_cmd_with_timeout("adb", &["devices"], DEVICE_TIMEOUT) else {
+        return Err("检测安卓设备超时，请检查 adb 是否正常工作".to_string());
+    };
+    let devices = parse_adb_devices(&out);
+    if devices.is_empty() {
+        return Err(
+            "未检测到已连接的安卓设备，请连接设备并开启 USB 调试（手机端需授权）".to_string(),
+        );
     }
+
+    // 尊重 ANDROID_SERIAL；多设备时不擅自选择，提示用户指定
+    if let Some(serial) = std::env::var_os("ANDROID_SERIAL") {
+        let serial = serial.to_string_lossy().into_owned();
+        if devices.iter().any(|d| d == &serial) {
+            return Ok(serial);
+        }
+        return Err(format!(
+            "ANDROID_SERIAL={serial} 不在已连接设备中（{}）",
+            devices.join(", ")
+        ));
+    }
+    if devices.len() == 1 {
+        return Ok(devices.into_iter().next().unwrap());
+    }
+    Err(format!(
+        "检测到多台安卓设备，请设置 ANDROID_SERIAL 或只连接一台：{}",
+        devices.join(", ")
+    ))
 }
 
-/// 解析 `adb devices`：只认状态为 `device` 的行（排除 offline / unauthorized）。
-fn parse_adb_devices(output: &str) -> Option<String> {
+/// 解析 `adb devices`：返回所有状态为 `device` 的序列号
+/// （排除 offline / unauthorized）。
+fn parse_adb_devices(output: &str) -> Vec<String> {
+    let mut devices = Vec::new();
     for line in output.lines() {
         let mut tokens = line.split_whitespace();
         let (Some(serial), Some(state)) = (tokens.next(), tokens.next()) else {
             continue;
         };
         if state == "device" {
-            return Some(serial.to_string());
+            devices.push(serial.to_string());
         }
     }
-    None
+    devices
 }
 
 #[cfg(target_os = "macos")]
@@ -365,7 +391,7 @@ else
 fi
 if [ $STATUS -ne 0 ]; then
     echo ""
-    echo "✗ 安装失败（退出码 $STATUS）"
+    echo "✗ 安装失败（退出码 ${{STATUS}}）"
     {tail}
     exit $STATUS
 fi
@@ -393,7 +419,7 @@ echo ""
 if [ $STATUS -eq 0 ]; then
     echo "✓ 构建、安装并启动完成"
 else
-    echo "✗ 启动失败（退出码 $STATUS）"
+    echo "✗ 启动失败（退出码 ${{STATUS}}）"
 fi
 {tail}"#,
         tail = tail_hint(),
@@ -418,7 +444,7 @@ echo ""
 if [ $STATUS -eq 0 ]; then
     echo "✓ 构建安装完成"
 else
-    echo "✗ 构建安装失败（退出码 $STATUS）"
+    echo "✗ 构建安装失败（退出码 ${{STATUS}}）"
 fi
 {tail}"#,
         header = script_header("Flutter Android 构建安装", project, device),
@@ -443,7 +469,7 @@ flutter build ios --profile
 STATUS=$?
 if [ $STATUS -ne 0 ]; then
     echo ""
-    echo "✗ 构建失败（退出码 $STATUS）"
+    echo "✗ 构建失败（退出码 ${{STATUS}}）"
     {tail}
     exit $STATUS
 fi
@@ -465,27 +491,156 @@ fi
     )
 }
 
-fn android_script(project: &Path, device: &str) -> String {
-    format!(
-        r#"{header}if [ -f ./gradlew ]; then
-    ANDROID_SERIAL="$DEVICE" sh ./gradlew installDebug
+/// Android 原生构建安装：
+/// - 找到含 `applicationId` 的 application 模块（优先 `app/`）；
+/// - 枚举该模块的 `install*Debug` 任务（自动排除 `*AndroidTest`），
+///   多个 flavor 时在终端里让用户选择；
+/// - 只执行 `:module:install<Variant>Debug`，避免根级 `installDebug`
+///   把各 library 的 androidTest 任务一起拉起来；
+/// - 安装后用 `adb shell monkey` 启动 App。
+const ANDROID_BUILD_BODY: &str = r#"export ANDROID_SERIAL="$DEVICE"
+
+if ! command -v adb >/dev/null 2>&1; then
+    echo "✗ 未找到 adb，请安装 Android SDK Platform Tools"
+    echo ""
+    echo "按 Enter 键关闭..."
+    read
+    exit 1
+fi
+
+if [ -f ./gradlew ]; then
+    run_gradle() { sh ./gradlew "$@"; }
 elif command -v gradle >/dev/null 2>&1; then
-    ANDROID_SERIAL="$DEVICE" gradle installDebug
+    run_gradle() { gradle "$@"; }
 else
     echo "✗ 未找到 Gradle（缺少 ./gradlew 或 gradle 命令）"
-    false
+    echo ""
+    echo "按 Enter 键关闭..."
+    read
+    exit 1
 fi
-STATUS=$?
-echo ""
-if [ $STATUS -eq 0 ]; then
-    echo "✓ 构建安装完成"
+
+# 定位 application 模块（root build.gradle 可能通过 subprojects 统一 apply 插件，
+# 因此以 applicationId 作为判断依据）
+APP_MODULE=""
+APP_BUILD=""
+while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    if grep -Eq 'applicationId[[:space:]]*=?[[:space:]]*"' "$f" 2>/dev/null; then
+        d=$(dirname "$f")
+        case "$d" in
+            ./app|app) APP_MODULE="$d"; APP_BUILD="$f"; break ;;
+        esac
+        if [ -z "$APP_MODULE" ]; then
+            APP_MODULE="$d"
+            APP_BUILD="$f"
+        fi
+    fi
+done <<EOF
+$(find . -maxdepth 4 \( -name build.gradle -o -name build.gradle.kts \) -not -path '*/build/*' -not -path './.gradle/*' 2>/dev/null)
+EOF
+
+if [ -z "$APP_MODULE" ]; then
+    echo "✗ 未找到 Android application 模块（build.gradle 中缺少 applicationId）"
+    echo ""
+    echo "按 Enter 键关闭..."
+    read
+    exit 1
+fi
+
+APP_PATH=$(printf '%s' "$APP_MODULE" | sed 's|^\./||; s|/|:|g')
+if [ -n "$APP_PATH" ]; then
+    APP_PATH=":$APP_PATH"
+fi
+echo "应用模块: ${APP_PATH:-<root>}"
+
+echo "正在检测构建变体..."
+TASKS=$(run_gradle "${APP_PATH}:tasks" --all --console=plain 2>/dev/null \
+    | awk '{print $1}' | grep -E '^install.*Debug$' | sort -u)
+
+if [ -z "$TASKS" ]; then
+    if grep -q "productFlavors" "$APP_BUILD" 2>/dev/null; then
+        echo "✗ 检测到 productFlavors，但无法获取 install 任务列表"
+        echo "  请确认项目能在终端中执行: ./gradlew ${APP_PATH}:tasks"
+        echo ""
+        echo "按 Enter 键关闭..."
+        read
+        exit 1
+    fi
+    TASKS="installDebug"
+fi
+
+TASK_COUNT=$(printf '%s\n' "$TASKS" | wc -l | tr -d ' ')
+if [ "$TASK_COUNT" -eq 1 ]; then
+    INSTALL_TASK=$(printf '%s\n' "$TASKS" | head -n 1)
 else
-    echo "✗ 构建安装失败（退出码 $STATUS）"
+    echo "检测到多个构建变体，请选择要安装的版本："
+    PS3="请输入编号: "
+    INSTALL_TASK=""
+    if [ -t 0 ]; then
+        select t in $TASKS; do
+            if [ -n "$t" ]; then
+                INSTALL_TASK="$t"
+                break
+            fi
+        done
+    else
+        INSTALL_TASK=$(printf '%s\n' "$TASKS" | head -n 1)
+        echo "非交互环境，默认使用: $INSTALL_TASK"
+    fi
 fi
-{tail}"#,
-        header = script_header("Android 原生构建安装", project, device),
-        tail = tail_hint(),
-    )
+
+if [ -z "$INSTALL_TASK" ]; then
+    echo "✗ 未选择构建变体"
+    echo ""
+    echo "按 Enter 键关闭..."
+    read
+    exit 1
+fi
+
+echo ""
+echo "执行: ./gradlew ${APP_PATH}:${INSTALL_TASK}"
+run_gradle "${APP_PATH}:${INSTALL_TASK}"
+STATUS=$?
+
+if [ $STATUS -ne 0 ]; then
+    echo ""
+    echo "✗ 构建安装失败（退出码 ${STATUS}）"
+    echo ""
+    echo "按 Enter 键关闭..."
+    read
+    exit $STATUS
+fi
+
+echo "✓ 安装完成"
+
+# 解析 applicationId 并启动 App
+APP_ID=$(grep -Eo 'applicationId[[:space:]]*=?[[:space:]]*"[^"]+"' "$APP_BUILD" 2>/dev/null \
+    | sed -E 's/.*"([^"]+)"/\1/' | head -n 1)
+if [ -z "$APP_ID" ]; then
+    APP_ID=$(sed -n 's/.*package="\([^"]*\)".*/\1/p' "$APP_MODULE/src/main/AndroidManifest.xml" 2>/dev/null | head -n 1)
+fi
+
+if [ -z "$APP_ID" ]; then
+    echo "⚠ 未能解析 applicationId，已安装但未自动启动"
+else
+    echo "正在启动 ${APP_ID} ..."
+    if adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
+        echo "✓ 构建、安装并启动完成"
+    else
+        echo "⚠ 安装成功，但自动启动失败（请在手机上手动打开）"
+    fi
+fi
+
+echo ""
+echo "按 Enter 键关闭..."
+read
+"#;
+
+fn android_script(project: &Path, device: &str) -> String {
+    let mut script = script_header("Android 原生构建安装", project, device);
+    script.push_str(ANDROID_BUILD_BODY);
+    script
 }
 
 #[cfg(target_os = "macos")]
@@ -520,13 +675,31 @@ fi
 
 echo "工程: $TARGET"
 echo "Scheme: $SCHEME"
+
+# 项目未配置开发团队时，自动使用本机 Apple Development 证书对应的 Team，
+# 否则 xcodebuild 会报 "Signing ... requires a development team"。
+EXISTING_TEAM=$(xcodebuild "$TARGET_FLAG" "$TARGET" -scheme "$SCHEME" -configuration Debug -showBuildSettings 2>/dev/null \
+    | sed -n 's/^ *DEVELOPMENT_TEAM = //p' | sed '/^$/d' | head -n 1)
+TEAM_ARG=""
+if [ -z "$EXISTING_TEAM" ]; then
+    TEAM=$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -En 's/.*Apple Development:.*\(([A-Z0-9]{{10}})\).*/\1/p' | head -n 1)
+    if [ -n "$TEAM" ]; then
+        echo "项目未配置开发团队，自动使用证书团队: $TEAM"
+        TEAM_ARG="DEVELOPMENT_TEAM=$TEAM"
+    else
+        echo "⚠ 项目未配置开发团队，且本机未找到 Apple Development 证书"
+        echo "  请登录 Xcode 的 Apple ID，或在 Signing & Capabilities 中选择 Team"
+    fi
+fi
+
 echo ""
 xcodebuild "$TARGET_FLAG" "$TARGET" -scheme "$SCHEME" -configuration Debug \
-    -destination "id=$DEVICE" -derivedDataPath build -allowProvisioningUpdates build
+    -destination "id=$DEVICE" -derivedDataPath build -allowProvisioningUpdates $TEAM_ARG build
 STATUS=$?
 if [ $STATUS -ne 0 ]; then
     echo ""
-    echo "✗ 构建失败（退出码 $STATUS）"
+    echo "✗ 构建失败（退出码 ${{STATUS}}）"
     {tail}
     exit $STATUS
 fi
@@ -571,11 +744,11 @@ mod tests {
                    unauthorized-device\tunauthorized\n\
                    offline-device\toffline\n";
         assert_eq!(
-            parse_adb_devices(out).as_deref(),
-            Some("WGWWKNLZWKYDOBHY")
+            parse_adb_devices(out),
+            vec!["WGWWKNLZWKYDOBHY", "emulator-5554"]
         );
-        assert_eq!(parse_adb_devices("List of devices attached\n\n"), None);
-        assert_eq!(parse_adb_devices("unauthorized-device\tunauthorized\n"), None);
+        assert!(parse_adb_devices("List of devices attached\n\n").is_empty());
+        assert!(parse_adb_devices("unauthorized-device\tunauthorized\n").is_empty());
     }
 
     #[test]
@@ -764,6 +937,74 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
             String::from_utf8_lossy(&out.stdout).contains("✓ 构建、安装并启动完成"),
             "输出: {}",
             String::from_utf8_lossy(&out.stdout)
+        );
+
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&bin);
+        let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    /// 原生 iOS：项目没配 DEVELOPMENT_TEAM 时自动用本机证书团队，
+/// 并验证构建失败时退出码能正确显示（不是 `??`）。
+    #[cfg(all(target_os = "macos", unix))]
+    #[test]
+    fn ios_native_script_auto_selects_team_and_reports_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = temp_dir("ios-native");
+        std::fs::create_dir_all(project.join("Demo.xcodeproj")).unwrap();
+        let bin = temp_dir("ios-native-bin");
+        let log_dir = temp_dir("ios-native-log");
+        let log = log_dir.join("calls.log");
+
+        let write_exec = |name: &str, body: String| {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        write_exec(
+            "xcodebuild",
+            format!(
+                "#!/bin/sh\necho \"xcodebuild $@\" >> '{}'\n\
+                 case \"$*\" in\n\
+                 *-showBuildSettings*) echo \"    DEVELOPMENT_TEAM = \"; exit 0 ;;\n\
+                 *-list*) printf 'Information about project:\\n    Schemes:\\n        Demo\\n'; exit 0 ;;\n\
+                 *) echo \"** BUILD FAILED **\"; exit 65 ;;\n\
+                 esac\n",
+                log.display()
+            ),
+        );
+        // 模拟本机唯一的 Apple Development 证书
+        write_exec(
+            "security",
+            "#!/bin/sh\necho '  1) ABC \"Apple Development: Test (FAKETEAM01)\"'\n".to_string(),
+        );
+
+        let script = ios_script(&project, "device-1");
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("自动使用证书团队: FAKETEAM01"),
+            "未自动选择团队，输出:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("✗ 构建失败（退出码 65）"),
+            "退出码显示异常，输出:\n{stdout}"
+        );
+        assert_eq!(out.status.code(), Some(65));
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("DEVELOPMENT_TEAM=FAKETEAM01"),
+            "构建命令未带上团队参数:\n{calls}"
         );
 
         let _ = std::fs::remove_dir_all(&project);

@@ -116,7 +116,7 @@ ff --hidden     # 显示隐藏文件
 - 自动识别项目类型并安装、启动：
   - **Flutter Android** → `flutter build apk --debug` + `flutter install --debug -d <设备>`
   - **Flutter iOS** → `flutter build ios --profile` + `xcrun devicectl device install` + 自动启动（iOS debug 包只能由 Flutter 工具启动，直接点桌面图标会提示 “Flutter App can only be launched from flutter tooling”，所以这里用 profile 构建；也避免了 `flutter run` 依赖的 macOS 本地网络权限）
-  - **原生 Android** → `./gradlew installDebug`（自动绑定 `ANDROID_SERIAL`）
+  - **原生 Android** → 自动定位 application 模块和 flavor，执行 `:app:install<Variant>Debug`（多个 flavor 时在终端里选择），安装后自动启动；避免根级 `installDebug` 误跑 library 的 androidTest 任务
   - **原生 iOS** → `xcodebuild build` + `xcrun devicectl device install` + 自动启动
 - 构建在系统终端中执行，耗时过程不会阻塞 ftree
 - 未连接设备时直接在底部提示，不会打开终端
