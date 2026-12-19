@@ -39,6 +39,21 @@ impl Drop for TuiGuard {
     }
 }
 
+/// 启动子进程并交给后台线程回收。
+///
+/// ftree 是长期运行的 TUI：子进程退出后若无人 `wait()`，它会一直以
+/// `<defunct>`（僵尸）占着进程表，直到 ftree 自己退出为止。
+/// 实测：每次「双击打开 terax」的暖启动都会留下一个僵尸 terax
+/// （新进程把参数转发给已在运行的实例后立即退出，而 ftree 从不回收它）。
+pub(crate) fn spawn_and_reap(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd.spawn()?;
+    // 阻塞在 wait() 上的线程不占 CPU；冷启动时它可能要等上几个小时。
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn print_usage() {
     println!("ftree — 终端交互式文件树工具");
     println!();
@@ -124,4 +139,56 @@ fn main() {
     let mut app = App::new(start, show_hidden);
     let _ = app.run(&mut terminal);
     drop(terminal);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::spawn_and_reap;
+
+    /// 当前进程名下处于 Z（僵尸）状态的子进程数量。读 /proc/<pid>/stat 的
+    /// `state` 与 `ppid` 字段；comm 可能含空格/括号，所以从最后一个 ')' 之后切。
+    fn zombie_children() -> usize {
+        let me = std::process::id();
+        let mut count = 0;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r.trim()) else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let state = fields.next().unwrap_or("");
+            let ppid = fields.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+            if ppid == me && state == "Z" {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// 回归测试：spawn 出来的子进程必须被回收，不能留下 <defunct>。
+    /// （实测 bug：每次双击打开 terax 的暖启动都会在 ftree 名下留一个僵尸 terax）
+    #[test]
+    fn spawn_and_reap_reaps_child() {
+        // 其它测试（剪贴板）也会派生子进程，用 before 做基线，只断言"没有新增僵尸"
+        let before = zombie_children();
+
+        let mut cmd = std::process::Command::new("true");
+        spawn_and_reap(&mut cmd).expect("spawn 失败");
+
+        for _ in 0..100 {
+            if zombie_children() <= before {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("子进程未被回收，残留僵尸 {}", zombie_children());
+    }
 }

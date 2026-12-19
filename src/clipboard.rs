@@ -206,6 +206,11 @@ impl Clipboard {
             .map_err(|e| format!("写入剪贴板失败: {e}"))?;
         let _ = buf.flush();
         drop(buf); // EOF → 数据交给剪贴板进程
+        // 交给后台线程回收：xclip 在选区被其它程序接管后会退出，
+        // 若无人 wait()，它会一直以 <defunct> 留在进程表里（ftree 是长期运行的 TUI）。
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         Ok(())
     }
 
