@@ -1,7 +1,8 @@
 //! 移动端构建安装：识别项目类型、检测已连接设备、生成终端执行脚本。
 //!
 //! - Flutter 项目：
-//!   - Android：`flutter build apk --debug` + `flutter install --debug -d <device>`
+//!   - Android：`flutter build apk --debug` + `adb install -r -t` 覆盖安装
+//!     （`flutter install` 在应用已安装时会先卸载旧版本，清空登录态等数据）
 //!   - iOS：`flutter build ios --profile` + `xcrun devicectl device install/process launch`
 //!     （iOS debug 包只能由 flutter 工具启动，桌面点开会提示
 //!     "Flutter App can only be launched from flutter tooling"；而 `flutter run`
@@ -431,19 +432,57 @@ fn flutter_android_script(project: &Path, device: &str) -> String {
         r#"{header}if ! command -v flutter >/dev/null 2>&1; then
     echo "✗ 未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH"
     STATUS=1
+elif ! command -v adb >/dev/null 2>&1; then
+    echo "✗ 未找到 adb，请安装 Android SDK Platform Tools"
+    STATUS=1
 else
-    # flutter install 只负责安装已构建的产物，必须先显式 build
     flutter build apk --debug
     STATUS=$?
     if [ $STATUS -eq 0 ]; then
-        flutter install --debug -d "$DEVICE"
-        STATUS=$?
+        APK="build/app/outputs/flutter-apk/app-debug.apk"
+        if [ ! -f "$APK" ]; then
+            APK=$(find build/app/outputs/flutter-apk -maxdepth 1 -type f -name '*-debug.apk' 2>/dev/null | head -n 1)
+        fi
+        if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            APK=$(find build/app/outputs -type f -name '*-debug.apk' 2>/dev/null | head -n 1)
+        fi
+        if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "✗ 未找到 debug APK（请检查 flutter build apk 的输出）"
+            STATUS=1
+        else
+            # 关键：不要用 Flutter 的 install 子命令。该命令在应用已安装时会先
+            # 卸载旧版本再安装，应用数据（登录态等）会被清空。
+            # 直接用 `adb install -r` 覆盖安装，保留数据。
+            echo ""
+            echo "覆盖安装（保留应用数据）: $APK"
+            adb -s "$DEVICE" install -r -t "$APK"
+            STATUS=$?
+            if [ $STATUS -eq 0 ]; then
+                APP_ID=$(grep -Eho 'applicationId[[:space:]]*=?[[:space:]]*"[^"]+"' android/app/build.gradle android/app/build.gradle.kts 2>/dev/null \
+                    | sed -E 's/.*"([^"]+)"/\1/' | head -n 1)
+                if [ -z "$APP_ID" ]; then
+                    APP_ID=$(sed -n 's/.*package="\([^"]*\)".*/\1/p' android/app/src/main/AndroidManifest.xml 2>/dev/null | head -n 1)
+                fi
+                if [ -n "$APP_ID" ]; then
+                    echo "正在启动 ${{APP_ID}} ..."
+                    if adb -s "$DEVICE" shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
+                        echo "✓ 构建、覆盖安装并启动完成（应用数据已保留）"
+                    else
+                        echo "✓ 构建、覆盖安装完成（自动启动失败，请手动打开；应用数据已保留）"
+                    fi
+                else
+                    echo "✓ 构建、覆盖安装完成（未解析到 applicationId，请手动启动；应用数据已保留）"
+                fi
+            else
+                echo ""
+                echo "⚠ 覆盖安装失败。为避免清空应用数据，没有卸载旧版本。"
+                echo "  常见原因：签名不一致、版本号回退、存储空间不足。"
+            fi
+        fi
     fi
 fi
-echo ""
-if [ $STATUS -eq 0 ]; then
-    echo "✓ 构建安装完成"
-else
+if [ $STATUS -ne 0 ]; then
+    echo ""
     echo "✗ 构建安装失败（退出码 ${{STATUS}}）"
 fi
 {tail}"#,
@@ -599,7 +638,7 @@ if [ -z "$INSTALL_TASK" ]; then
 fi
 
 echo ""
-echo "执行: ./gradlew ${APP_PATH}:${INSTALL_TASK}"
+echo "执行: ./gradlew ${APP_PATH}:${INSTALL_TASK}（覆盖安装，保留应用数据）"
 run_gradle "${APP_PATH}:${INSTALL_TASK}"
 STATUS=$?
 
@@ -809,7 +848,7 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
         }
     }
 
-    /// 用伪造的 flutter 命令执行脚本，返回 (调用参数日志, 脚本输出)。
+    /// 用伪造的 flutter / adb 命令执行脚本，返回 (调用参数日志, 脚本输出)。
     #[cfg(unix)]
     fn run_with_fake_flutter(script: &str, tag: &str) -> (String, String) {
         use std::os::unix::fs::PermissionsExt;
@@ -822,12 +861,27 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
         std::fs::write(
             &flutter,
             format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
+                "#!/bin/sh\necho \"flutter $@\" >> '{}'\n\
+                 if [ \"$1\" = build ]; then\n\
+                 mkdir -p build/app/outputs/flutter-apk\n\
+                 : > build/app/outputs/flutter-apk/app-debug.apk\n\
+                 fi\nexit 0\n",
                 log.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&flutter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adb = bin.join("adb");
+        std::fs::write(
+            &adb,
+            format!(
+                "#!/bin/sh\necho \"adb $@\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let out = std::process::Command::new("bash")
             .arg("-c")
@@ -852,20 +906,37 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
         (calls, stdout)
     }
 
-    /// 端到端校验 Flutter Android 脚本的命令顺序：必须先 build 再 install
-    /// （`flutter install` 不会自动构建）。
+    /// 端到端校验 Flutter Android 脚本：先 build，再用 `adb install -r` 覆盖安装
+    /// （绝不能走 `flutter install`，它会在已安装时先卸载，清空登录态等数据）。
     #[cfg(unix)]
     #[test]
-    fn flutter_android_script_builds_then_installs() {
+    fn flutter_android_script_builds_then_overwrite_installs() {
         let project = temp_dir("flutter-android");
+        std::fs::create_dir_all(project.join("android/app")).unwrap();
+        std::fs::write(
+            project.join("android/app/build.gradle.kts"),
+            "android {\n    defaultConfig {\n        applicationId = \"com.example.demo\"\n    }\n}\n",
+        )
+        .unwrap();
         let script = flutter_android_script(&project, "device-1");
+
+        // 防回归：脚本里不能出现会卸载应用的命令
+        assert!(!script.contains("flutter install"), "脚本不应使用 flutter install");
+        assert!(!script.contains("adb uninstall"), "脚本不应卸载应用");
+        assert!(script.contains("install -r -t"), "必须是覆盖安装");
+
         let (calls, stdout) = run_with_fake_flutter(&script, "flutter-android");
 
         assert_eq!(
             calls,
-            "build apk --debug\ninstall --debug -d device-1\n"
+            "flutter build apk --debug\n\
+             adb -s device-1 install -r -t build/app/outputs/flutter-apk/app-debug.apk\n\
+             adb -s device-1 shell monkey -p com.example.demo -c android.intent.category.LAUNCHER 1\n"
         );
-        assert!(stdout.contains("✓ 构建安装完成"), "输出: {stdout}");
+        assert!(
+            stdout.contains("✓ 构建、覆盖安装并启动完成（应用数据已保留）"),
+            "输出: {stdout}"
+        );
 
         let _ = std::fs::remove_dir_all(&project);
     }
