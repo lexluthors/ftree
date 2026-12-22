@@ -16,6 +16,11 @@
 //!
 //! 设备检测在打开终端之前完成（带超时）；没有连接设备时直接返回提示，
 //! 由调用方以 toast 展示，不会弹出终端窗口。
+//!
+//! 多设备策略：检测到的所有设备默认全部安装；同一台设备同时以 USB 和
+//! 无线出现时只保留 USB（Android 通过 `getprop ro.serialno` 判定物理设备；
+//! iOS 的 devicectl 每台设备只列一条记录，安装时系统自动优先走 USB）。
+//! `ANDROID_SERIAL` 环境变量可强制只安装到指定设备。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -61,8 +66,8 @@ fn prepare_android(dir: &Path, root: &Path) -> Result<MobilePlan, String> {
         if !has_command("flutter") {
             return Err("未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH".to_string());
         }
-        let device = android_device()?;
-        let script = flutter_android_script(&project, &device);
+        let devices = android_devices()?;
+        let script = flutter_android_script(&project, &devices);
         return Ok(MobilePlan {
             dir: project,
             script,
@@ -77,8 +82,8 @@ fn prepare_android(dir: &Path, root: &Path) -> Result<MobilePlan, String> {
         return Err("未找到 Gradle（项目缺少 gradlew，系统也未安装 gradle）".to_string());
     }
 
-    let device = android_device()?;
-    let script = android_script(&project, &device);
+    let devices = android_devices()?;
+    let script = android_script(&project, &devices);
     Ok(MobilePlan {
         dir: project,
         script,
@@ -104,8 +109,8 @@ fn prepare_ios(dir: &Path, root: &Path) -> Result<MobilePlan, String> {
         if !has_command("flutter") {
             return Err("未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH".to_string());
         }
-        let device = ios_device()?;
-        let script = flutter_ios_script(&project, &device);
+        let devices = ios_devices()?;
+        let script = flutter_ios_script(&project, &devices);
         return Ok(MobilePlan {
             dir: project,
             script,
@@ -118,8 +123,8 @@ fn prepare_ios(dir: &Path, root: &Path) -> Result<MobilePlan, String> {
     if !has_command("xcodebuild") {
         return Err("未找到 xcodebuild，请安装 Xcode".to_string());
     }
-    let device = ios_device()?;
-    let script = ios_script(&project, &device);
+    let devices = ios_devices()?;
+    let script = ios_script(&project, &devices);
     Ok(MobilePlan {
         dir: project,
         script,
@@ -224,7 +229,28 @@ fn is_ios_project(dir: &Path) -> bool {
 
 // ---------- 设备检测 ----------
 
-fn android_device() -> Result<String, String> {
+/// `adb devices` 中的一条已连接记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdbDevice {
+    serial: String,
+    /// 无线连接（`adb connect ip:port` 或无线调试的 mDNS 名称）
+    wireless: bool,
+}
+
+/// 无线连接判定：`ip:port` 形式，或 Android 11+ 无线调试的 mDNS 名称。
+fn is_wireless_serial(serial: &str) -> bool {
+    serial.contains(':')
+        || serial.ends_with("._adb-tls-connect._tcp")
+        || serial.ends_with("._adb-tls-pairing._tcp")
+        || serial.ends_with("._adb._tcp")
+}
+
+/// 单设备硬件序列号探测超时（adb server 已就绪时通常毫秒级完成）。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 检测所有已连接的安卓设备。
+/// 同一台设备同时以 USB 和无线出现时只保留 USB；不同设备全部返回。
+fn android_devices() -> Result<Vec<String>, String> {
     if !has_command("adb") {
         return Err("未检测到 adb，请安装 Android SDK Platform Tools".to_string());
     }
@@ -238,29 +264,35 @@ fn android_device() -> Result<String, String> {
         );
     }
 
-    // 尊重 ANDROID_SERIAL；多设备时不擅自选择，提示用户指定
+    // 尊重 ANDROID_SERIAL：强制只安装到指定设备
     if let Some(serial) = std::env::var_os("ANDROID_SERIAL") {
         let serial = serial.to_string_lossy().into_owned();
-        if devices.iter().any(|d| d == &serial) {
-            return Ok(serial);
+        if devices.iter().any(|d| d.serial == serial) {
+            return Ok(vec![serial]);
         }
         return Err(format!(
             "ANDROID_SERIAL={serial} 不在已连接设备中（{}）",
-            devices.join(", ")
+            serial_list(&devices)
         ));
     }
+
+    // 单设备无需探测硬件序列号
     if devices.len() == 1 {
-        return Ok(devices.into_iter().next().unwrap());
+        return Ok(vec![devices[0].serial.clone()]);
     }
-    Err(format!(
-        "检测到多台安卓设备，请设置 ANDROID_SERIAL 或只连接一台：{}",
-        devices.join(", ")
-    ))
+    Ok(select_android_devices(&devices, physical_serial))
 }
 
-/// 解析 `adb devices`：返回所有状态为 `device` 的序列号
-/// （排除 offline / unauthorized）。
-fn parse_adb_devices(output: &str) -> Vec<String> {
+fn serial_list(devices: &[AdbDevice]) -> String {
+    devices
+        .iter()
+        .map(|d| d.serial.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// 解析 `adb devices` 中状态为 `device` 的记录（排除 offline / unauthorized）。
+fn parse_adb_devices(output: &str) -> Vec<AdbDevice> {
     let mut devices = Vec::new();
     for line in output.lines() {
         let mut tokens = line.split_whitespace();
@@ -268,36 +300,101 @@ fn parse_adb_devices(output: &str) -> Vec<String> {
             continue;
         };
         if state == "device" {
-            devices.push(serial.to_string());
+            devices.push(AdbDevice {
+                serial: serial.to_string(),
+                wireless: is_wireless_serial(serial),
+            });
         }
     }
     devices
 }
 
+/// 查询设备的硬件序列号：同一台手机无论 USB 还是无线连接都相同。
+/// 失败/超时返回 None（由调用方回退到 adb 序列号）。
+fn physical_serial(serial: &str) -> Option<String> {
+    for prop in ["ro.serialno", "ro.boot.serialno"] {
+        let out = read_cmd_with_timeout(
+            "adb",
+            &["-s", serial, "shell", "getprop", prop],
+            PROBE_TIMEOUT,
+        )?;
+        let value = out.trim();
+        if !value.is_empty() && value != "unknown" {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// 兜底物理标识：
+/// - 无线调试 mDNS 序列号形如 `adb-<硬件序列号>-<随机段>._adb-tls-connect._tcp`，
+///   提取中间的硬件序列号（getprop 失败时仍能与 USB 序列号对上）；
+/// - 其它情况用 adb 序列号自身作为标识。
+fn fallback_physical_id(serial: &str) -> String {
+    if let Some(rest) = serial.strip_prefix("adb-") {
+        if let Some(pos) = rest.find("._") {
+            let body = &rest[..pos];
+            if let Some(dash) = body.rfind('-') {
+                return body[..dash].to_string();
+            }
+        }
+    }
+    serial.to_string()
+}
+
+/// 按物理设备去重，返回最终安装目标（保持首次出现的顺序）：
+/// 同一台设备同时有 USB 和无线连接时只保留 USB；仅有无线时保留无线。
+/// `physical` 提供物理设备标识（硬件序列号），失败时回退到 `fallback_physical_id`。
+fn select_android_devices(
+    devices: &[AdbDevice],
+    physical: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    // (物理标识, 选中的 adb 序列号, 选中项是否无线)
+    let mut groups: Vec<(String, String, bool)> = Vec::new();
+    for device in devices {
+        let identity =
+            physical(&device.serial).unwrap_or_else(|| fallback_physical_id(&device.serial));
+        match groups.iter_mut().find(|(id, ..)| *id == identity) {
+            Some((_, serial, wireless)) => {
+                if *wireless && !device.wireless {
+                    *serial = device.serial.clone();
+                    *wireless = false;
+                }
+            }
+            None => groups.push((identity, device.serial.clone(), device.wireless)),
+        }
+    }
+    groups.into_iter().map(|(_, serial, _)| serial).collect()
+}
+
 #[cfg(target_os = "macos")]
-fn ios_device() -> Result<String, String> {
+fn ios_devices() -> Result<Vec<String>, String> {
     // Xcode 15+：devicectl 带 Reality 列，可以精确过滤模拟器
     if let Some(out) =
         read_cmd_with_timeout("xcrun", &["devicectl", "list", "devices"], DEVICE_TIMEOUT)
     {
-        if let Some(id) = parse_devicectl_devices(&out) {
-            return Ok(id);
+        let devices = parse_devicectl_devices(&out);
+        if !devices.is_empty() {
+            return Ok(devices);
         }
     }
     // 旧版 Xcode 回退：xctrace 的 Devices 段只包含物理设备
     if let Some(out) = read_cmd_with_timeout("xcrun", &["xctrace", "list", "devices"], DEVICE_TIMEOUT)
     {
-        if let Some(id) = parse_xctrace_devices(&out) {
-            return Ok(id);
+        let devices = parse_xctrace_devices(&out);
+        if !devices.is_empty() {
+            return Ok(devices);
         }
     }
     Err("未检测到已连接的 iOS 真机设备，请用数据线连接并在手机上信任此电脑".to_string())
 }
 
-/// 解析 `xcrun devicectl list devices` 的表格输出。
+/// 解析 `xcrun devicectl list devices` 的表格输出，返回所有已连接的物理设备。
 /// 形如：`iPhone  00008101-... (UDID)  connected  iPhone 12 mini  physical`
+/// 同一台设备同时有 USB 和 Wi-Fi 时 devicectl 只输出一条记录，按 UDID 去重。
 #[cfg(any(target_os = "macos", test))]
-fn parse_devicectl_devices(output: &str) -> Option<String> {
+fn parse_devicectl_devices(output: &str) -> Vec<String> {
+    let mut devices = Vec::new();
     for line in output.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if !tokens.iter().any(|t| *t == "connected") || !tokens.iter().any(|t| *t == "physical")
@@ -306,17 +403,19 @@ fn parse_devicectl_devices(output: &str) -> Option<String> {
         }
         if let Some(pos) = tokens.iter().position(|t| *t == "(UDID)") {
             if pos > 0 {
-                return Some(tokens[pos - 1].to_string());
+                push_unique(&mut devices, tokens[pos - 1]);
             }
         }
     }
-    None
+    devices
 }
 
-/// 解析 `xcrun xctrace list devices` 的 `== Devices ==` 段。
-/// 形如：`iPhone (27.0.1) (00008101-...)`；主机名行只有一个括号，会被排除。
+/// 解析 `xcrun xctrace list devices` 的 `== Devices ==` 段，返回所有物理设备。
+/// 形如：`iPhone (27.0.1) (00008101-...)`，可能带 `(Wi-Fi)` 连接方式标注；
+/// 主机名行只有一个括号，会被排除。同一 UDID 只保留一条。
 #[cfg(any(target_os = "macos", test))]
-fn parse_xctrace_devices(output: &str) -> Option<String> {
+fn parse_xctrace_devices(output: &str) -> Vec<String> {
+    let mut devices = Vec::new();
     let mut in_devices = false;
     for line in output.lines() {
         let line = line.trim();
@@ -327,17 +426,28 @@ fn parse_xctrace_devices(output: &str) -> Option<String> {
         if !in_devices || line.is_empty() {
             continue;
         }
-        // 至少两组括号：版本号 + UDID
+        // 至少两组括号：版本号 + UDID（连接方式标注可能在 UDID 之后）
         let groups: Vec<&str> = line.split('(').collect();
         if groups.len() < 3 {
             continue;
         }
-        let udid = groups.last()?.trim().trim_end_matches(')').trim();
-        if udid.len() >= 20 {
-            return Some(udid.to_string());
+        let udid = groups[1..]
+            .iter()
+            .rev()
+            .map(|g| g.trim().trim_end_matches(')').trim())
+            .find(|g| g.len() >= 20);
+        if let Some(udid) = udid {
+            push_unique(&mut devices, udid);
         }
     }
-    None
+    devices
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn push_unique(list: &mut Vec<String>, value: &str) {
+    if !list.iter().any(|v| v == value) {
+        list.push(value.to_string());
+    }
 }
 
 fn has_command(name: &str) -> bool {
@@ -355,138 +465,178 @@ read
 "#
 }
 
-/// 脚本公共头部：进入项目目录、打印目标信息。
-fn script_header(title: &str, project: &Path, device: &str) -> String {
+/// 脚本公共头部：进入项目目录、打印目标信息、写入设备数组 DEVICES。
+fn script_header(title: &str, project: &Path, devices: &[String]) -> String {
     let dir = quote(&project.to_string_lossy());
-    let device = quote(device);
+    let array = devices
+        .iter()
+        .map(|d| quote(d))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let joined = devices.join(", ");
     let project_display = project.display().to_string();
     format!(
         r#"cd {dir} || {{ echo "✗ 无法进入项目目录"; echo ""; echo "按 Enter 键关闭..."; read; exit 1; }}
 echo "=== {title} ==="
 echo "项目: {project_display}"
-DEVICE={device}
-echo "设备: $DEVICE"
+DEVICES=({array})
+echo "设备: {joined}（共 {count} 台）"
 echo ""
-"#
+"#,
+        count = devices.len(),
     )
 }
 
-/// iOS 构建完成后的公共流程：安装 →（devicectl / ios-deploy）→ 读取 Bundle ID → 启动。
-/// 依赖调用方已设置 `$APP`（.app 路径）和 `$DEVICE`。
+/// iOS 构建完成后的公共流程：逐台安装 → 读取 Bundle ID → 启动。
+/// 依赖调用方已设置 `$APP`（.app 路径）和 `$DEVICES`（设备数组）。
 fn ios_install_launch_tail() -> String {
     format!(
         r#"echo ""
 echo "正在安装到设备..."
 INSTALLER=""
 if xcrun devicectl --version >/dev/null 2>&1; then
-    xcrun devicectl device install app --device "$DEVICE" "$APP"
-    STATUS=$?
     INSTALLER="devicectl"
 elif command -v ios-deploy >/dev/null 2>&1; then
-    ios-deploy --id "$DEVICE" --bundle "$APP"
-    STATUS=$?
     INSTALLER="ios-deploy"
 else
     echo "✗ 未找到 devicectl（需要 Xcode 15+）或 ios-deploy"
-    STATUS=1
-fi
-if [ $STATUS -ne 0 ]; then
-    echo ""
-    echo "✗ 安装失败（退出码 ${{STATUS}}）"
     {tail}
-    exit $STATUS
+    exit 1
 fi
-echo "✓ 安装完成"
 
-echo ""
-echo "正在启动应用..."
 BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist" 2>/dev/null)
 if [ -z "$BUNDLE_ID" ]; then
     echo "✗ 无法读取 Bundle ID（$APP/Info.plist）"
     {tail}
     exit 1
 fi
-if [ "$INSTALLER" = "devicectl" ]; then
-    xcrun devicectl device process launch --terminate-existing --device "$DEVICE" "$BUNDLE_ID"
-    STATUS=$?
-elif [ "$INSTALLER" = "ios-deploy" ]; then
-    ios-deploy --id "$DEVICE" --justlaunch --bundle "$APP"
-    STATUS=$?
-else
-    STATUS=1
-fi
+
+FAILED=0
+TOTAL=0
+for DEVICE in "${{DEVICES[@]}}"; do
+    TOTAL=$((TOTAL + 1))
+    echo ""
+    echo "---- 安装到 $DEVICE ----"
+    if [ "$INSTALLER" = "devicectl" ]; then
+        xcrun devicectl device install app --device "$DEVICE" "$APP"
+        STATUS=$?
+    else
+        ios-deploy --id "$DEVICE" --bundle "$APP"
+        STATUS=$?
+    fi
+    if [ $STATUS -ne 0 ]; then
+        echo ""
+        echo "✗ $DEVICE 安装失败（退出码 ${{STATUS}}）"
+        FAILED=$((FAILED + 1))
+        continue
+    fi
+    echo "✓ $DEVICE 安装完成"
+
+    echo "正在 $DEVICE 上启动应用..."
+    if [ "$INSTALLER" = "devicectl" ]; then
+        xcrun devicectl device process launch --terminate-existing --device "$DEVICE" "$BUNDLE_ID"
+        STATUS=$?
+    else
+        ios-deploy --id "$DEVICE" --justlaunch --bundle "$APP"
+        STATUS=$?
+    fi
+    if [ $STATUS -eq 0 ]; then
+        echo "✓ $DEVICE 构建、安装并启动完成"
+    else
+        echo "✗ $DEVICE 启动失败（退出码 ${{STATUS}}）"
+        FAILED=$((FAILED + 1))
+    fi
+done
 
 echo ""
-if [ $STATUS -eq 0 ]; then
-    echo "✓ 构建、安装并启动完成"
+if [ $FAILED -eq 0 ]; then
+    echo "✓ 全部 $TOTAL 台设备构建、安装并启动完成"
 else
-    echo "✗ 启动失败（退出码 ${{STATUS}}）"
+    echo "✗ $FAILED/$TOTAL 台设备失败"
 fi
 {tail}"#,
         tail = tail_hint(),
     )
 }
 
-fn flutter_android_script(project: &Path, device: &str) -> String {
+fn flutter_android_script(project: &Path, devices: &[String]) -> String {
     format!(
         r#"{header}if ! command -v flutter >/dev/null 2>&1; then
     echo "✗ 未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH"
-    STATUS=1
-elif ! command -v adb >/dev/null 2>&1; then
-    echo "✗ 未找到 adb，请安装 Android SDK Platform Tools"
-    STATUS=1
-else
-    flutter build apk --debug
-    STATUS=$?
-    if [ $STATUS -eq 0 ]; then
-        APK="build/app/outputs/flutter-apk/app-debug.apk"
-        if [ ! -f "$APK" ]; then
-            APK=$(find build/app/outputs/flutter-apk -maxdepth 1 -type f -name '*-debug.apk' 2>/dev/null | head -n 1)
-        fi
-        if [ -z "$APK" ] || [ ! -f "$APK" ]; then
-            APK=$(find build/app/outputs -type f -name '*-debug.apk' 2>/dev/null | head -n 1)
-        fi
-        if [ -z "$APK" ] || [ ! -f "$APK" ]; then
-            echo "✗ 未找到 debug APK（请检查 flutter build apk 的输出）"
-            STATUS=1
-        else
-            # 关键：不要用 Flutter 的 install 子命令。该命令在应用已安装时会先
-            # 卸载旧版本再安装，应用数据（登录态等）会被清空。
-            # 直接用 `adb install -r` 覆盖安装，保留数据。
-            echo ""
-            echo "覆盖安装（保留应用数据）: $APK"
-            adb -s "$DEVICE" install -r -t "$APK"
-            STATUS=$?
-            if [ $STATUS -eq 0 ]; then
-                APP_ID=$(grep -Eho 'applicationId[[:space:]]*=?[[:space:]]*"[^"]+"' android/app/build.gradle android/app/build.gradle.kts 2>/dev/null \
-                    | sed -E 's/.*"([^"]+)"/\1/' | head -n 1)
-                if [ -z "$APP_ID" ]; then
-                    APP_ID=$(sed -n 's/.*package="\([^"]*\)".*/\1/p' android/app/src/main/AndroidManifest.xml 2>/dev/null | head -n 1)
-                fi
-                if [ -n "$APP_ID" ]; then
-                    echo "正在启动 ${{APP_ID}} ..."
-                    if adb -s "$DEVICE" shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
-                        echo "✓ 构建、覆盖安装并启动完成（应用数据已保留）"
-                    else
-                        echo "✓ 构建、覆盖安装完成（自动启动失败，请手动打开；应用数据已保留）"
-                    fi
-                else
-                    echo "✓ 构建、覆盖安装完成（未解析到 applicationId，请手动启动；应用数据已保留）"
-                fi
-            else
-                echo ""
-                echo "⚠ 覆盖安装失败。为避免清空应用数据，没有卸载旧版本。"
-                echo "  常见原因：签名不一致、版本号回退、存储空间不足。"
-            fi
-        fi
-    fi
+    {tail}
+    exit 1
 fi
+if ! command -v adb >/dev/null 2>&1; then
+    echo "✗ 未找到 adb，请安装 Android SDK Platform Tools"
+    {tail}
+    exit 1
+fi
+
+flutter build apk --debug
+STATUS=$?
 if [ $STATUS -ne 0 ]; then
     echo ""
-    echo "✗ 构建安装失败（退出码 ${{STATUS}}）"
+    echo "✗ 构建失败（退出码 ${{STATUS}}）"
+    {tail}
+    exit $STATUS
+fi
+
+APK="build/app/outputs/flutter-apk/app-debug.apk"
+if [ ! -f "$APK" ]; then
+    APK=$(find build/app/outputs/flutter-apk -maxdepth 1 -type f -name '*-debug.apk' 2>/dev/null | head -n 1)
+fi
+if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+    APK=$(find build/app/outputs -type f -name '*-debug.apk' 2>/dev/null | head -n 1)
+fi
+if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+    echo "✗ 未找到 debug APK（请检查 flutter build apk 的输出）"
+    {tail}
+    exit 1
+fi
+
+APP_ID=$(grep -Eho 'applicationId[[:space:]]*=?[[:space:]]*"[^"]+"' android/app/build.gradle android/app/build.gradle.kts 2>/dev/null \
+    | sed -E 's/.*"([^"]+)"/\1/' | head -n 1)
+if [ -z "$APP_ID" ]; then
+    APP_ID=$(sed -n 's/.*package="\([^"]*\)".*/\1/p' android/app/src/main/AndroidManifest.xml 2>/dev/null | head -n 1)
+fi
+
+# 关键：不要用 Flutter 的 install 子命令。该命令在应用已安装时会先
+# 卸载旧版本再安装，应用数据（登录态等）会被清空。
+# 直接用 `adb install -r` 覆盖安装，保留数据。
+FAILED=0
+TOTAL=0
+for DEVICE in "${{DEVICES[@]}}"; do
+    TOTAL=$((TOTAL + 1))
+    echo ""
+    echo "---- 安装到 $DEVICE ----"
+    echo "覆盖安装（保留应用数据）: $APK"
+    adb -s "$DEVICE" install -r -t "$APK"
+    INSTALL_STATUS=$?
+    if [ $INSTALL_STATUS -ne 0 ]; then
+        echo ""
+        echo "⚠ $DEVICE 覆盖安装失败（退出码 $INSTALL_STATUS）。为避免清空应用数据，没有卸载旧版本。"
+        echo "  常见原因：签名不一致、版本号回退、存储空间不足。"
+        FAILED=$((FAILED + 1))
+    elif [ -n "$APP_ID" ]; then
+        echo "正在 $DEVICE 上启动 ${{APP_ID}} ..."
+        if adb -s "$DEVICE" shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
+            echo "✓ $DEVICE 安装并启动完成（应用数据已保留）"
+        else
+            echo "✓ $DEVICE 安装完成（自动启动失败，请手动打开；应用数据已保留）"
+        fi
+    else
+        echo "✓ $DEVICE 安装完成（未解析到 applicationId，请手动启动；应用数据已保留）"
+    fi
+done
+
+echo ""
+if [ $FAILED -eq 0 ]; then
+    echo "✓ 全部 $TOTAL 台设备构建、覆盖安装并启动完成（应用数据已保留）"
+else
+    echo "✗ $FAILED/$TOTAL 台设备安装失败（应用数据已保留，未卸载旧版本）"
 fi
 {tail}"#,
-        header = script_header("Flutter Android 构建安装", project, device),
+        header = script_header("Flutter Android 构建安装", project, devices),
         tail = tail_hint(),
     )
 }
@@ -495,7 +645,7 @@ fi
 /// - debug 包必须由 `flutter run` 启动，而 flutter run 的 mDNS/VM service 发现
 ///   需要 macOS「本地网络」权限，否则报 "Flutter could not access the local network"；
 /// - profile 包是 AOT 构建，可以由 devicectl 直接安装并启动，也能随时从桌面点开。
-fn flutter_ios_script(project: &Path, device: &str) -> String {
+fn flutter_ios_script(project: &Path, devices: &[String]) -> String {
     format!(
         r#"{header}if ! command -v flutter >/dev/null 2>&1; then
     echo "✗ 未找到 flutter 命令，请确认 Flutter SDK 已加入 PATH"
@@ -524,7 +674,7 @@ if [ -z "$APP" ]; then
 fi
 
 {install_launch}"#,
-        header = script_header("Flutter iOS 构建安装", project, device),
+        header = script_header("Flutter iOS 构建安装", project, devices),
         tail = tail_hint(),
         install_launch = ios_install_launch_tail(),
     )
@@ -537,9 +687,7 @@ fi
 /// - 只执行 `:module:install<Variant>Debug`，避免根级 `installDebug`
 ///   把各 library 的 androidTest 任务一起拉起来；
 /// - 安装后用 `adb shell monkey` 启动 App。
-const ANDROID_BUILD_BODY: &str = r#"export ANDROID_SERIAL="$DEVICE"
-
-if ! command -v adb >/dev/null 2>&1; then
+const ANDROID_BUILD_BODY: &str = r#"if ! command -v adb >/dev/null 2>&1; then
     echo "✗ 未找到 adb，请安装 Android SDK Platform Tools"
     echo ""
     echo "按 Enter 键关闭..."
@@ -637,38 +785,50 @@ if [ -z "$INSTALL_TASK" ]; then
     exit 1
 fi
 
-echo ""
-echo "执行: ./gradlew ${APP_PATH}:${INSTALL_TASK}（覆盖安装，保留应用数据）"
-run_gradle "${APP_PATH}:${INSTALL_TASK}"
-STATUS=$?
-
-if [ $STATUS -ne 0 ]; then
-    echo ""
-    echo "✗ 构建安装失败（退出码 ${STATUS}）"
-    echo ""
-    echo "按 Enter 键关闭..."
-    read
-    exit $STATUS
-fi
-
-echo "✓ 安装完成"
-
-# 解析 applicationId 并启动 App
+# 解析 applicationId（安装后用于启动）
 APP_ID=$(grep -Eo 'applicationId[[:space:]]*=?[[:space:]]*"[^"]+"' "$APP_BUILD" 2>/dev/null \
     | sed -E 's/.*"([^"]+)"/\1/' | head -n 1)
 if [ -z "$APP_ID" ]; then
     APP_ID=$(sed -n 's/.*package="\([^"]*\)".*/\1/p' "$APP_MODULE/src/main/AndroidManifest.xml" 2>/dev/null | head -n 1)
 fi
 
-if [ -z "$APP_ID" ]; then
-    echo "⚠ 未能解析 applicationId，已安装但未自动启动"
-else
-    echo "正在启动 ${APP_ID} ..."
-    if adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
-        echo "✓ 构建、安装并启动完成"
-    else
-        echo "⚠ 安装成功，但自动启动失败（请在手机上手动打开）"
+FAILED=0
+TOTAL=0
+for DEVICE in "${DEVICES[@]}"; do
+    TOTAL=$((TOTAL + 1))
+    echo ""
+    echo "---- [$DEVICE] 执行: ./gradlew ${APP_PATH}:${INSTALL_TASK}（覆盖安装，保留应用数据）----"
+    # Gradle 的 install 任务通过 ANDROID_SERIAL 选择目标设备
+    export ANDROID_SERIAL="$DEVICE"
+    run_gradle "${APP_PATH}:${INSTALL_TASK}"
+    STATUS=$?
+
+    if [ $STATUS -ne 0 ]; then
+        echo ""
+        echo "✗ $DEVICE 构建安装失败（退出码 ${STATUS}）"
+        FAILED=$((FAILED + 1))
+        continue
     fi
+
+    echo "✓ $DEVICE 安装完成"
+
+    if [ -z "$APP_ID" ]; then
+        echo "⚠ 未能解析 applicationId，已安装但未自动启动"
+    else
+        echo "正在 $DEVICE 上启动 ${APP_ID} ..."
+        if adb -s "$DEVICE" shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
+            echo "✓ $DEVICE 构建、安装并启动完成"
+        else
+            echo "⚠ $DEVICE 安装成功，但自动启动失败（请在手机上手动打开）"
+        fi
+    fi
+done
+
+echo ""
+if [ $FAILED -eq 0 ]; then
+    echo "✓ 全部 $TOTAL 台设备构建、安装并启动完成"
+else
+    echo "✗ $FAILED/$TOTAL 台设备失败"
 fi
 
 echo ""
@@ -676,14 +836,14 @@ echo "按 Enter 键关闭..."
 read
 "#;
 
-fn android_script(project: &Path, device: &str) -> String {
-    let mut script = script_header("Android 原生构建安装", project, device);
+fn android_script(project: &Path, devices: &[String]) -> String {
+    let mut script = script_header("Android 原生构建安装", project, devices);
     script.push_str(ANDROID_BUILD_BODY);
     script
 }
 
 #[cfg(target_os = "macos")]
-fn ios_script(project: &Path, device: &str) -> String {
+fn ios_script(project: &Path, devices: &[String]) -> String {
     format!(
         r#"{header}if ! command -v xcodebuild >/dev/null 2>&1; then
     echo "✗ 未找到 xcodebuild，请安装 Xcode"
@@ -732,9 +892,12 @@ if [ -z "$EXISTING_TEAM" ]; then
     fi
 fi
 
+# 使用第一台设备作为构建目标：开发签名 profile 覆盖团队内所有已注册设备，
+# 构建产物可以安装到其余已连接设备
+BUILD_DEVICE="${{DEVICES[0]}}"
 echo ""
 xcodebuild "$TARGET_FLAG" "$TARGET" -scheme "$SCHEME" -configuration Debug \
-    -destination "id=$DEVICE" -derivedDataPath build -allowProvisioningUpdates $TEAM_ARG build
+    -destination "id=$BUILD_DEVICE" -derivedDataPath build -allowProvisioningUpdates $TEAM_ARG build
 STATUS=$?
 if [ $STATUS -ne 0 ]; then
     echo ""
@@ -751,7 +914,7 @@ if [ -z "$APP" ]; then
 fi
 
 {install_launch}"#,
-        header = script_header("iOS 原生构建安装", project, device),
+        header = script_header("iOS 原生构建安装", project, devices),
         tail = tail_hint(),
         install_launch = ios_install_launch_tail(),
     )
@@ -780,14 +943,78 @@ mod tests {
         let out = "List of devices attached\n\
                    WGWWKNLZWKYDOBHY\tdevice\n\
                    emulator-5554\tdevice\n\
+                   192.168.1.23:5555\tdevice\n\
+                   adb-R58M12345AB-abcdef._adb-tls-connect._tcp\tdevice\n\
                    unauthorized-device\tunauthorized\n\
                    offline-device\toffline\n";
+        let devices = parse_adb_devices(out);
+        let serials: Vec<&str> = devices.iter().map(|d| d.serial.as_str()).collect();
         assert_eq!(
-            parse_adb_devices(out),
-            vec!["WGWWKNLZWKYDOBHY", "emulator-5554"]
+            serials,
+            vec![
+                "WGWWKNLZWKYDOBHY",
+                "emulator-5554",
+                "192.168.1.23:5555",
+                "adb-R58M12345AB-abcdef._adb-tls-connect._tcp",
+            ]
         );
+        let wireless: Vec<bool> = devices.iter().map(|d| d.wireless).collect();
+        assert_eq!(wireless, vec![false, false, true, true]);
         assert!(parse_adb_devices("List of devices attached\n\n").is_empty());
         assert!(parse_adb_devices("unauthorized-device\tunauthorized\n").is_empty());
+    }
+
+    fn adb_device(serial: &str) -> AdbDevice {
+        AdbDevice {
+            serial: serial.to_string(),
+            wireless: is_wireless_serial(serial),
+        }
+    }
+
+    /// 多设备：不同物理设备全部保留；同一台手机的 USB + 无线只保留 USB。
+    #[test]
+    fn selects_all_devices_but_prefers_usb_for_same_phone() {
+        let devices = vec![
+            adb_device("R58M_USB"),
+            adb_device("192.168.1.23:5555"),
+            adb_device("OTHER_USB"),
+        ];
+        let selected = select_android_devices(&devices, |serial| match serial {
+            "R58M_USB" | "192.168.1.23:5555" => Some("R58M".to_string()),
+            "OTHER_USB" => Some("OTHER".to_string()),
+            _ => None,
+        });
+        assert_eq!(selected, vec!["R58M_USB", "OTHER_USB"]);
+
+        // 无线条目先出现、USB 后出现：最终仍保留 USB
+        let devices = vec![adb_device("192.168.1.23:5555"), adb_device("R58M_USB")];
+        let selected =
+            select_android_devices(&devices, |_| Some("R58M".to_string()));
+        assert_eq!(selected, vec!["R58M_USB"]);
+
+        // 只有无线连接的一台设备 → 保留无线
+        let devices = vec![adb_device("192.168.1.23:5555")];
+        let selected =
+            select_android_devices(&devices, |_| Some("R58M".to_string()));
+        assert_eq!(selected, vec!["192.168.1.23:5555"]);
+
+        // 模拟器与真机是不同设备 → 都保留
+        let devices = vec![adb_device("emulator-5554"), adb_device("R58M_USB")];
+        let selected = select_android_devices(&devices, |serial| {
+            Some(if serial == "emulator-5554" { "EMU" } else { "R58M" }.to_string())
+        });
+        assert_eq!(selected, vec!["emulator-5554", "R58M_USB"]);
+    }
+
+    /// getprop 失败时，mDNS 无线调试序列号能提取出硬件序列号与 USB 对上。
+    #[test]
+    fn extracts_physical_id_from_wireless_mdns_serial() {
+        assert_eq!(
+            fallback_physical_id("adb-R58M12345AB-abcdef._adb-tls-connect._tcp"),
+            "R58M12345AB"
+        );
+        assert_eq!(fallback_physical_id("192.168.1.23:5555"), "192.168.1.23:5555");
+        assert_eq!(fallback_physical_id("R58M12345AB"), "R58M12345AB");
     }
 
     #[test]
@@ -796,15 +1023,17 @@ mod tests {
 Name                Hostname   Identifier                                    State       Model                            Reality
 -----------------   --------   -------------------------------------------   ---------   ------------------------------   ---------
 iPhone                         00008101-000508211A78001E (UDID)              connected   iPhone 12 mini (iPhone13,1)      physical
+iPhone                         00008101-000508211A78001E (UDID)              connected   iPhone 12 mini (iPhone13,1)      physical
 iPhone 16          F9C8BB9C-E5A8-4687-892D-B1153B605DE9 (UDID)            shutdown    iPhone 16 (iPhone17,3)           simulated
 ";
+        // 同一 UDID 的重复行（有线/无线）去重后只保留一条
         assert_eq!(
-            parse_devicectl_devices(out).as_deref(),
-            Some("00008101-000508211A78001E")
+            parse_devicectl_devices(out),
+            vec!["00008101-000508211A78001E"]
         );
         // 模拟器/未连接设备不参与
         let only_sim = "iPhone 16  F9C8BB9C-E5A8-4687-892D-B1153B605DE9 (UDID)  shutdown  iPhone 16  simulated\n";
-        assert_eq!(parse_devicectl_devices(only_sim), None);
+        assert!(parse_devicectl_devices(only_sim).is_empty());
     }
 
     #[test]
@@ -813,27 +1042,31 @@ iPhone 16          F9C8BB9C-E5A8-4687-892D-B1153B605DE9 (UDID)            shutdo
 == Devices ==
 macmini (1BDBE5D3-5085-532D-989B-2BFC2FD59890)
 iPhone (27.0.1) (00008101-000508211A78001E)
+iPhone (27.0.1) (00008101-000508211A78001E) (Wi-Fi)
+iPhone 15 (27.0.1) (00008102-000123456789ABCD)
 
 == Simulators ==
 iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
 ";
+        // 所有真机都返回；同一 UDID 只保留一条；主机名和模拟器被排除
         assert_eq!(
-            parse_xctrace_devices(out).as_deref(),
-            Some("00008101-000508211A78001E")
+            parse_xctrace_devices(out),
+            vec!["00008101-000508211A78001E", "00008102-000123456789ABCD"]
         );
-        assert_eq!(parse_xctrace_devices("== Devices ==\nmacmini (abc)\n"), None);
+        assert!(parse_xctrace_devices("== Devices ==\nmacmini (abc)\n").is_empty());
     }
 
     #[test]
     fn generated_scripts_are_valid_bash() {
         let project = Path::new("/tmp/ftree project");
+        let devices = vec!["device-1".to_string(), "192.168.1.23:5555".to_string()];
         let mut scripts = vec![
-            flutter_android_script(project, "device-1"),
-            flutter_ios_script(project, "device-1"),
-            android_script(project, "device-1"),
+            flutter_android_script(project, &devices),
+            flutter_ios_script(project, &devices),
+            android_script(project, &devices),
         ];
         #[cfg(target_os = "macos")]
-        scripts.push(ios_script(project, "00008101-000508211A78001E"));
+        scripts.push(ios_script(project, &devices));
 
         for script in scripts {
             let out = std::process::Command::new("bash")
@@ -918,7 +1151,7 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
             "android {\n    defaultConfig {\n        applicationId = \"com.example.demo\"\n    }\n}\n",
         )
         .unwrap();
-        let script = flutter_android_script(&project, "device-1");
+        let script = flutter_android_script(&project, &["device-1".to_string()]);
 
         // 防回归：脚本里不能出现会卸载应用的命令
         assert!(!script.contains("flutter install"), "脚本不应使用 flutter install");
@@ -934,24 +1167,64 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
              adb -s device-1 shell monkey -p com.example.demo -c android.intent.category.LAUNCHER 1\n"
         );
         assert!(
-            stdout.contains("✓ 构建、覆盖安装并启动完成（应用数据已保留）"),
+            stdout.contains("✓ device-1 安装并启动完成（应用数据已保留）"),
+            "输出: {stdout}"
+        );
+        assert!(
+            stdout.contains("✓ 全部 1 台设备构建、覆盖安装并启动完成"),
             "输出: {stdout}"
         );
 
         let _ = std::fs::remove_dir_all(&project);
     }
 
-    /// iOS 使用 profile 模式构建，再由 devicectl 安装并启动：
+    /// 多设备：只构建一次 APK，逐台覆盖安装并启动。
+    #[cfg(unix)]
+    #[test]
+    fn flutter_android_script_installs_to_every_device() {
+        let project = temp_dir("flutter-android-multi");
+        std::fs::create_dir_all(project.join("android/app")).unwrap();
+        std::fs::write(
+            project.join("android/app/build.gradle.kts"),
+            "android {\n    defaultConfig {\n        applicationId = \"com.example.demo\"\n    }\n}\n",
+        )
+        .unwrap();
+        let devices = vec!["device-1".to_string(), "device-2".to_string()];
+        let script = flutter_android_script(&project, &devices);
+
+        let (calls, stdout) = run_with_fake_flutter(&script, "flutter-android-multi");
+
+        assert_eq!(
+            calls,
+            "flutter build apk --debug\n\
+             adb -s device-1 install -r -t build/app/outputs/flutter-apk/app-debug.apk\n\
+             adb -s device-1 shell monkey -p com.example.demo -c android.intent.category.LAUNCHER 1\n\
+             adb -s device-2 install -r -t build/app/outputs/flutter-apk/app-debug.apk\n\
+             adb -s device-2 shell monkey -p com.example.demo -c android.intent.category.LAUNCHER 1\n"
+        );
+        assert!(
+            stdout.contains("✓ device-1 安装并启动完成（应用数据已保留）")
+                && stdout.contains("✓ device-2 安装并启动完成（应用数据已保留）"),
+            "输出: {stdout}"
+        );
+        assert!(
+            stdout.contains("✓ 全部 2 台设备构建、覆盖安装并启动完成"),
+            "输出: {stdout}"
+        );
+
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// iOS 使用 profile 模式构建，再由 devicectl 逐台安装并启动：
     /// - debug 包会提示 "Flutter App can only be launched from flutter tooling"；
     /// - flutter run 又依赖 macOS 本地网络权限做 mDNS 发现。
     #[cfg(unix)]
-    #[test]
-    fn flutter_ios_script_builds_installs_and_launches() {
+    fn run_flutter_ios_script_with_fakes(devices: &[String], tag: &str) -> (String, String) {
         use std::os::unix::fs::PermissionsExt;
 
-        let project = temp_dir("flutter-ios");
-        let bin = temp_dir("flutter-ios-bin");
-        let log_dir = temp_dir("flutter-ios-log");
+        let project = temp_dir(&format!("flutter-ios-{tag}"));
+        let bin = temp_dir(&format!("flutter-ios-{tag}-bin"));
+        let log_dir = temp_dir(&format!("flutter-ios-{tag}-log"));
         let log = log_dir.join("calls.log");
 
         let write_exec = |name: &str, body: String| {
@@ -983,7 +1256,7 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
         // Bundle ID 读取
         write_exec("plutil", "#!/bin/sh\necho com.example.demo\n".to_string());
 
-        let script = flutter_ios_script(&project, "device-1");
+        let script = flutter_ios_script(&project, devices);
         let out = std::process::Command::new("bash")
             .arg("-c")
             .arg(&script)
@@ -997,22 +1270,56 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
             "脚本执行报错:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&bin);
+        let _ = std::fs::remove_dir_all(&log_dir);
+        (calls, stdout)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flutter_ios_script_builds_installs_and_launches() {
+        let (calls, stdout) =
+            run_flutter_ios_script_with_fakes(&["device-1".to_string()], "single");
         assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
+            calls,
             "flutter build ios --profile\n\
              xcrun devicectl --version\n\
              xcrun devicectl device install app --device device-1 build/ios/iphoneos/Runner.app\n\
              xcrun devicectl device process launch --terminate-existing --device device-1 com.example.demo\n"
         );
         assert!(
-            String::from_utf8_lossy(&out.stdout).contains("✓ 构建、安装并启动完成"),
-            "输出: {}",
-            String::from_utf8_lossy(&out.stdout)
+            stdout.contains("✓ device-1 构建、安装并启动完成"),
+            "输出: {stdout}"
         );
+        assert!(
+            stdout.contains("✓ 全部 1 台设备构建、安装并启动完成"),
+            "输出: {stdout}"
+        );
+    }
 
-        let _ = std::fs::remove_dir_all(&project);
-        let _ = std::fs::remove_dir_all(&bin);
-        let _ = std::fs::remove_dir_all(&log_dir);
+    /// 多设备：只构建一次，逐台安装并启动。
+    #[cfg(unix)]
+    #[test]
+    fn flutter_ios_script_installs_to_every_device() {
+        let devices = vec!["device-1".to_string(), "device-2".to_string()];
+        let (calls, stdout) = run_flutter_ios_script_with_fakes(&devices, "multi");
+        assert_eq!(
+            calls,
+            "flutter build ios --profile\n\
+             xcrun devicectl --version\n\
+             xcrun devicectl device install app --device device-1 build/ios/iphoneos/Runner.app\n\
+             xcrun devicectl device process launch --terminate-existing --device device-1 com.example.demo\n\
+             xcrun devicectl device install app --device device-2 build/ios/iphoneos/Runner.app\n\
+             xcrun devicectl device process launch --terminate-existing --device device-2 com.example.demo\n"
+        );
+        assert!(
+            stdout.contains("✓ 全部 2 台设备构建、安装并启动完成"),
+            "输出: {stdout}"
+        );
     }
 
     /// 原生 iOS：项目没配 DEVELOPMENT_TEAM 时自动用本机证书团队，
@@ -1052,7 +1359,7 @@ iPhone 16 Simulator (18.1) (F9C8BB9C-E5A8-4687-892D-B1153B605DE9)
             "#!/bin/sh\necho '  1) ABC \"Apple Development: Test (FAKETEAM01)\"'\n".to_string(),
         );
 
-        let script = ios_script(&project, "device-1");
+        let script = ios_script(&project, &["device-1".to_string()]);
         let out = std::process::Command::new("bash")
             .arg("-c")
             .arg(&script)
